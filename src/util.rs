@@ -78,6 +78,29 @@ pub fn group_digits(n: u64) -> String {
     out
 }
 
+/// Where a junction or symbolic link points, written the way people write paths.
+/// `None` when the path is not a link or Windows will not say.
+pub fn link_target(path: &Path) -> Option<String> {
+    let target = std::fs::read_link(long_path(path)).ok()?;
+    let shown = display_path(&target);
+    Some(shown.strip_prefix("\\??\\").unwrap_or(&shown).to_string())
+}
+
+/// What the report says about a link. The target is named when it is known,
+/// because a familiar folder name can itself be a junction.
+pub fn link_kept_note(path: &Path, dry_run: bool) -> String {
+    match (link_target(path), dry_run) {
+        (Some(target), true) => {
+            format!("A link to {target}: only the link would be removed, not what it points to.")
+        }
+        (Some(target), false) => {
+            format!("The link to {target} was removed; what it pointed to was not touched.")
+        }
+        (None, true) => "A link: only the link would be removed, not what it points to.".into(),
+        (None, false) => "The link was removed; what it pointed to was not touched.".into(),
+    }
+}
+
 /// A path as people write it: without the `\\?\` prefix.
 pub fn display_path(p: &Path) -> String {
     let s = p.to_string_lossy();

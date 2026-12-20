@@ -209,7 +209,7 @@ A shredder should be hard to misuse, so these are enforced in the engine as well
 - **Typed confirmation** for partition and disk wipes.
 - **Hard refusals:** the Windows volume and the disk it is on, the disk ShredForge runs from, the Windows folder, Program Files, user profile roots, and drive roots given as folders. This also applies when a link points into one of them.
 - **If the Windows disk cannot be identified, every disk wipe is refused.**
-- **Links are never followed.** A junction or symbolic link is removed; its target is left alone.
+- **Links are never followed.** A junction or symbolic link is removed; its target is left alone. A familiar folder name can itself be a junction: on some profiles `Documenti` points at `Documents`. Shredding that name removes only the junction. The real folder stays. To shred the files, choose the real folder.
 - **Dry run and demo mode** let you see what would happen first.
 - **Schedules cannot touch whole drives**, and a schedule you removed or switched off can no longer do anything, even if its Windows task were left behind.
 

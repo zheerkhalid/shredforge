@@ -915,7 +915,10 @@ fn describe(item: &ListItem) -> String {
     if item.refusal.is_some() {
         "Will not be shredded".into()
     } else if item.is_link {
-        "Link: only the link is removed".into()
+        match crate::util::link_target(&item.path) {
+            Some(target) => format!("Link to {target}: only the link is removed"),
+            None => "Link: only the link is removed".into(),
+        }
     } else if item.is_folder {
         match item.files {
             Some(n) => format!("Folder · {}", plural(n, "file", "files")),

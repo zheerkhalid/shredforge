@@ -35,7 +35,12 @@ Folders are emptied first; then their dates are reset, and they are renamed
 and removed the same way.
 
 **Links are never followed.** If a folder contains a junction or a symbolic
-link, the link is removed and whatever it points to is left alone.
+link, the link is removed and whatever it points to is left alone. The same
+rule applies when the name you choose is itself a junction. On some Windows
+profiles the Documents folder is also reachable as `Documenti`, and that name
+is a junction. Shredding `Documenti` removes only the junction. `Documents`
+and the files inside it stay. The report names the folder the link pointed to.
+To shred those files, choose the real folder.
 
 **Files in use** cannot be overwritten. They are reported and left untouched.
 You can ask ShredForge to offer them again after your next sign-in; it then

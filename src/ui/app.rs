@@ -665,7 +665,12 @@ impl App {
                 let mut flash = false;
                 for i in self.items.iter().filter(|i| paths.contains(&i.path)) {
                     let detail = if i.is_link {
-                        "link: only the link is removed".to_string()
+                        match crate::util::link_target(&i.path) {
+                            Some(target) => {
+                                format!("link to {target}: only the link is removed")
+                            }
+                            None => "link: only the link is removed".to_string(),
+                        }
                     } else if i.is_folder {
                         folders += 1;
                         match (i.files, i.bytes) {

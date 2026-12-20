@@ -524,7 +524,7 @@ impl Run<'_> {
                 ItemKind::Link,
                 0,
                 ItemStatus::WouldShred,
-                "A link: only the link would be removed, not what it points to.".into(),
+                crate::util::link_kept_note(path, true),
             );
             return;
         }
@@ -534,6 +534,9 @@ impl Run<'_> {
         if attrs & ATTR_READONLY != 0 {
             set_attrs(path, attrs & !ATTR_READONLY);
         }
+        // Read the target while the link is still there. After removal,
+        // Windows can no longer say where it pointed.
+        let note = crate::util::link_kept_note(path, false);
         // remove_dir / remove_file on a reparse point remove the link itself.
         let result = if attrs & ATTR_DIRECTORY != 0 {
             std::fs::remove_dir(long_path(path))
@@ -543,13 +546,7 @@ impl Run<'_> {
         match result {
             Ok(()) => {
                 self.summary.links += 1;
-                self.item(
-                    path,
-                    ItemKind::Link,
-                    0,
-                    ItemStatus::LinkRemoved,
-                    "The link was removed; what it pointed to was not touched.".into(),
-                );
+                self.item(path, ItemKind::Link, 0, ItemStatus::LinkRemoved, note);
             }
             Err(e) => self.item(path, ItemKind::Link, 0, ItemStatus::Failed, io_message(&e)),
         }
@@ -1111,10 +1108,24 @@ mod tests {
         );
         let link_item = s.items.iter().find(|i| i.kind == ItemKind::Link).unwrap();
         assert_eq!(link_item.status, ItemStatus::LinkRemoved);
+        assert!(
+            link_item.detail.contains(&display_path(&outside)),
+            "the report names the target that was left alone: {}",
+            link_item.detail
+        );
 
         // A link chosen directly: the same.
         let direct = t.path("direct-link");
         assert!(crate::sys::make_junction(&direct, &outside));
+        let mut dry = opts(vec![Pass::Zeros]);
+        dry.dry_run = true;
+        let preview = shred(std::slice::from_ref(&direct), &dry);
+        assert!(
+            preview.items[0].detail.contains(&display_path(&outside)),
+            "the dry run names the target: {}",
+            preview.items[0].detail
+        );
+        assert!(direct.exists());
         let s = shred(std::slice::from_ref(&direct), &opts(vec![Pass::Zeros]));
         assert_eq!((s.links, s.files, s.problems), (1, 0, 0));
         assert!(!path_exists(&direct));
