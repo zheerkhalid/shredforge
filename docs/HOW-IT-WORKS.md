@@ -216,6 +216,8 @@ What it means in practice:
   only and with ordinary rights. The task only names the schedule; what the
   job does is read from ShredForge's own list when it runs. Remove or switch
   off the schedule in ShredForge and the task can no longer do anything.
+  The same checks used when the schedule was saved run again before the job
+  starts. A schedule that no longer passes them does nothing.
 - Every safety rule above applies to every run.
 - Every run leaves a report on the Reports page, marked with its schedule.
 - The PC must be on and you must be signed in. A run that was missed starts

@@ -171,8 +171,9 @@ fn report_result(result: Result<(), String>, ok: &str) -> i32 {
 }
 
 /// What Windows Task Scheduler starts. The job comes from the list kept by
-/// the Schedule page: an id that is not in it (removed, or never there) or a
-/// schedule that is switched off does nothing.
+/// the Schedule page: an id that is not in it (removed, or never there), a
+/// schedule that is switched off, or a schedule that no longer passes the
+/// checks used when it was saved, does nothing.
 fn run_schedule(id: &str) -> i32 {
     let dir = sys::app_dir();
     let Some(s) = schedule::load(&dir).into_iter().find(|s| s.id == id) else {
@@ -183,6 +184,12 @@ fn run_schedule(id: &str) -> i32 {
     if !s.enabled {
         println!("This schedule is switched off. Nothing was done.");
         return 0;
+    }
+    // The list is read again at run time. A hand-edited file must not skip
+    // the checks that `register` applied when the schedule was saved.
+    if let Err(e) = s.validate() {
+        eprintln!("This schedule is not valid any more. Nothing was done. {e}");
+        return 3;
     }
     let settings = Settings::load(&dir);
     run_job(

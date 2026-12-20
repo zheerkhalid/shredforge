@@ -33,7 +33,8 @@ Options:
 Other:
   --register-menu / --unregister-menu   add or remove the Explorer right-click entry
   --run-schedule <id>  run a job from the Schedule page (this is what Windows Task
-                      Scheduler starts); does nothing if that schedule was removed
+                      Scheduler starts); does nothing if that schedule was removed,
+                      switched off, or is no longer valid
   --remove-schedules  remove every ShredForge task from Windows Task Scheduler
   --selftest          shred test files in a temp folder and wipe a test disk image
   --screenshot <png> [--view <name>] [--light]   render one screen and exit (with --demo)
