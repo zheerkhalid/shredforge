@@ -96,7 +96,7 @@ Shred files, folders, free space, whole partitions and whole disks, from the app
 
 ### 🧾 Reports
 - An erasure report for every job: what, algorithm, passes, verification, time, errors
-- Says how many files were read back and matched
+- Says how many files were read back and matched. An empty file is not counted: there was nothing to read back.
 - Text, HTML and JSON
 - History page inside the app
 

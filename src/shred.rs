@@ -430,6 +430,7 @@ impl Run<'_> {
         let before = self.p.done;
         let streams_before = self.summary.streams;
         let mismatched_before = self.summary.bytes_mismatched;
+        let verified_before = self.summary.bytes_verified;
         let mut links = 1;
         let result = self.overwrite_file(path).and_then(|file| {
             links = link_count(&file);
@@ -469,7 +470,9 @@ impl Run<'_> {
                         }
                     ));
                 }
-                if self.opts.verify {
+                // An empty file is never read back: there are no bytes to compare.
+                // Count the file only when this file, or one of its streams, was read.
+                if self.opts.verify && self.summary.bytes_verified > verified_before {
                     self.summary.files_verified += 1;
                 }
                 self.item(
@@ -1243,6 +1246,14 @@ mod tests {
         let s = shred(&[a, b], &o);
         assert_eq!((s.files, s.files_verified, s.files_mismatched), (2, 2, 0));
         assert_eq!(s.bytes_verified, 70_010);
+        // An empty file is shredded, but it is not counted as read back.
+        let empty = t.path("empty.bin");
+        std::fs::write(&empty, []).unwrap();
+        let with_data = t.path("with-data.bin");
+        std::fs::write(&with_data, secret(10)).unwrap();
+        let s = shred(&[empty, with_data], &o);
+        assert_eq!((s.files, s.files_verified, s.files_mismatched), (2, 1, 0));
+        assert_eq!(s.bytes_verified, 10);
         // Without verification nothing is claimed.
         let c = t.path("c.bin");
         std::fs::write(&c, secret(10)).unwrap();

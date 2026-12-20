@@ -26,6 +26,7 @@ For every file, in this order:
 4. The unused tail of the file's last cluster (the "cluster tip") is
    overwritten too. It can hold bytes of an older, longer version of the file.
 5. If verification is on, the last pass is read back and compared.
+   An empty file has no bytes to read back, so it is not counted as verified.
 6. The file is cut to zero length and its dates are set to 1 January 1980.
 7. The name is replaced several times by random names of the same length, so
    the old name is overwritten in the folder's records.

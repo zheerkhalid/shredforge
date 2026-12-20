@@ -231,7 +231,12 @@ fn run_files(
                 report.files_mismatched = s.files_mismatched;
                 report.verification =
                     verification_line(s.files_verified, s.files_mismatched, s.bytes_verified);
-                report.verify_passed = Some(s.bytes_mismatched == 0);
+                // No file was read back: do not mark verification as passed.
+                report.verify_passed = if s.files_verified + s.files_mismatched == 0 {
+                    None
+                } else {
+                    Some(s.bytes_mismatched == 0)
+                };
             }
             if s.hard_linked > 0 {
                 report.notes.push(format!(
@@ -278,7 +283,10 @@ fn run_files(
 
 /// One sentence on what reading the files back showed.
 pub fn verification_line(matched: u64, mismatched: u64, bytes: u64) -> String {
-    if mismatched == 0 {
+    if mismatched == 0 && matched == 0 {
+        // Verification was asked for, but no file had bytes to read back.
+        "Nothing was read back: no file had data to check.".into()
+    } else if mismatched == 0 {
         format!(
             "Passed: {} read back after the last pass and matched ({} checked)",
             plural(matched, "file", "files"),
@@ -742,6 +750,29 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
 
         assert!(verification_line(3, 1, 10).starts_with("FAILED: 1 file did not match"));
+        assert_eq!(
+            verification_line(0, 0, 0),
+            "Nothing was read back: no file had data to check."
+        );
+
+        let empty_dir =
+            std::env::temp_dir().join(format!("shredforge-verify-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&empty_dir);
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let empty = empty_dir.join("empty.bin");
+        std::fs::write(&empty, []).unwrap();
+        let mut o = opts("zero");
+        o.verify_files = true;
+        let r = go(&Job::Files(vec![empty]), &o);
+        assert_eq!(r.outcome, Outcome::Completed);
+        assert_eq!((r.files, r.files_verified, r.files_mismatched), (1, 0, 0));
+        assert_eq!(
+            r.verification,
+            "Nothing was read back: no file had data to check."
+        );
+        assert_eq!(r.verify_passed, None);
+        assert!(!r.verification.starts_with("Passed"));
+        std::fs::remove_dir_all(&empty_dir).unwrap();
     }
 
     #[test]
