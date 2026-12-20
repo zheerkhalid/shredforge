@@ -21,7 +21,7 @@ Shred files, folders, free space, whole partitions and whole disks, from the app
   <img alt="Right-click menu" src="https://img.shields.io/badge/Explorer-right--click%20menu-FF7A1A?style=flat-square" />
   <img alt="Setup and portable" src="https://img.shields.io/badge/setup%20%2B%20portable-no%20runtimes-10C98F?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-100%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-102%20passing-10C98F?style=flat-square" />
   <img alt="Version" src="https://img.shields.io/badge/version-1.1.1-FF7A1A?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
@@ -209,7 +209,7 @@ A shredder should be hard to misuse, so these are enforced in the engine as well
 - **Typed confirmation** for partition and disk wipes.
 - **Hard refusals:** the Windows volume and the disk it is on, the disk ShredForge runs from, the Windows folder, Program Files, user profile roots, and drive roots given as folders. This also applies when a link points into one of them.
 - **If the Windows disk cannot be identified, every disk wipe is refused.**
-- **Links are never followed.** A junction or symbolic link is removed; its target is left alone.
+- **Links are never followed.** A junction or symbolic link is removed; its target is left alone. A disk-image wipe refuses a link instead of opening the target.
 - **Dry run and demo mode** let you see what would happen first.
 - **Schedules cannot touch whole drives**, and a schedule you removed or switched off can no longer do anything, even if its Windows task were left behind.
 

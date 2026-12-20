@@ -542,7 +542,15 @@ pub fn run_with(
             let abs = std::path::absolute(path).unwrap_or_else(|_| path.clone());
             match guard.check_path(&abs) {
                 Err(f) => apply_fail(&mut report, f),
-                Ok(()) => match std::fs::metadata(crate::util::long_path(&abs)) {
+                // A symbolic link is a name, not the image. Following it would
+                // overwrite whatever it points to, including a protected file.
+                Ok(()) if crate::safety::is_link(&abs) => apply_fail(
+                    &mut report,
+                    Fail::Refused(
+                        "Refused: the path is a link, and links are never followed.".into(),
+                    ),
+                ),
+                Ok(()) => match std::fs::symlink_metadata(crate::util::long_path(&abs)) {
                     Err(e) => apply_fail(&mut report, Fail::Error(crate::core::io_message(&e))),
                     Ok(m) if !m.is_file() => apply_fail(
                         &mut report,
@@ -834,6 +842,31 @@ mod tests {
         );
         assert_eq!(r.outcome, Outcome::Refused);
         assert_eq!(std::fs::read(&img).unwrap(), data, "untouched");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `--wipe-image` must not follow a symbolic link to another file.
+    #[test]
+    fn image_wipe_refuses_a_symbolic_link_and_leaves_the_target() {
+        let dir = std::env::temp_dir().join(format!("shredforge-img-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("secret.bin");
+        let data = vec![9u8; 64];
+        std::fs::write(&target, &data).unwrap();
+        let link = dir.join("alias.img");
+        std::os::windows::fs::symlink_file(&target, &link).expect("file symlink");
+        let o = opts("zero");
+        let dry = {
+            let mut o = o.clone();
+            o.dry_run = true;
+            go(&Job::Image { path: link.clone() }, &o)
+        };
+        assert_eq!(dry.outcome, Outcome::Refused, "{:?}", dry.errors);
+        let r = go(&Job::Image { path: link.clone() }, &o);
+        assert_eq!(r.outcome, Outcome::Refused, "{:?}", r.errors);
+        assert_eq!(std::fs::read(&target).unwrap(), data, "target untouched");
+        assert!(link.exists(), "the link itself is left alone");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -36,6 +36,8 @@ and removed the same way.
 
 **Links are never followed.** If a folder contains a junction or a symbolic
 link, the link is removed and whatever it points to is left alone.
+`--wipe-image` refuses a link as well: it does not open the file on the other
+side.
 
 **Files in use** cannot be overwritten. They are reported and left untouched.
 You can ask ShredForge to offer them again after your next sign-in; it then

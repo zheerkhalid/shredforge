@@ -10,8 +10,13 @@ use crate::method::{Method, PassWriter};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io;
-use std::os::windows::fs::FileExt;
+use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
+
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+/// Open the name itself. Without this, Windows follows a symbolic link and the
+/// write lands on the target.
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 pub trait BlockDevice: Send {
     /// Size in bytes.
@@ -35,9 +40,17 @@ pub struct ImageDevice {
 
 impl ImageDevice {
     pub fn open(path: &Path) -> io::Result<ImageDevice> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to follow a link; a disk image wipe needs the file itself",
+            ));
+        }
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
         let len = file.metadata()?.len();
         Ok(ImageDevice {
@@ -634,6 +647,20 @@ mod tests {
             "the size is unchanged"
         );
         assert!(!bytes.windows(SECRET.len()).any(|w| w == SECRET));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn image_open_refuses_a_symbolic_link() {
+        let dir = std::env::temp_dir().join(format!("shredforge-img-open-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.img");
+        std::fs::write(&target, secret_data(64)).unwrap();
+        let link = dir.join("alias.img");
+        std::os::windows::fs::symlink_file(&target, &link).expect("file symlink");
+        let err = ImageDevice::open(&link).err().expect("link refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&target).unwrap(), secret_data(64));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
