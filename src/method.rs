@@ -508,18 +508,8 @@ pub fn os_random(buf: &mut [u8]) {
         )
     };
     if status.is_err() {
-        // Extremely unlikely; fall back to something that still differs per run.
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0) as u64;
-        let mut x = t ^ ((std::process::id() as u64) << 32) ^ 0x9E37_79B9_7F4A_7C15;
-        for b in buf.iter_mut() {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            *b = x as u8;
-        }
+        // A shredder must not continue with a predictable generator.
+        std::process::abort();
     }
 }
 

@@ -70,7 +70,9 @@ are there because some policies and contracts still name them.
 "+ verify" means the algorithm itself asks for the result to be read back, so
 ShredForge always verifies with it. Random data comes from a ChaCha stream
 keyed by the Windows cryptographic generator; because the stream can be
-replayed, a random pass can be verified byte for byte.
+replayed, a random pass can be verified byte for byte. If Windows cannot
+provide random bytes, ShredForge stops instead of continuing with a weaker
+generator.
 
 ### Where sources disagree
 
