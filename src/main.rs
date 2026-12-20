@@ -184,6 +184,10 @@ fn run_schedule(id: &str) -> i32 {
         println!("This schedule is switched off. Nothing was done.");
         return 0;
     }
+    if let Err(e) = s.validate() {
+        eprintln!("This schedule is not valid any more. Nothing was done. {e}");
+        return 3;
+    }
     let settings = Settings::load(&dir);
     run_job(
         CliJob {
