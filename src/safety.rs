@@ -4,7 +4,7 @@
 
 use crate::core::Fail;
 use crate::drives::{Disk, Topology, Volume};
-use crate::util::{display_path, long_path, norm};
+use crate::util::{display_path, drive_letter, long_path, norm, wide_path};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,8 +254,150 @@ impl Guard {
                 )?;
             }
         }
+        // A hard link is another name for the same bytes. The name we were
+        // given can be allowed while another name is protected; overwriting
+        // either name destroys both.
+        self.check_other_names(&abs, &shown)?;
         Ok(())
     }
+
+    fn check_other_names(&self, abs: &Path, shown: &str) -> Result<(), Fail> {
+        if is_link(abs) || !is_regular_file(abs) {
+            return Ok(());
+        }
+        match hard_link_names(abs) {
+            Ok(names) => {
+                for name in names {
+                    if norm(&name) == norm(abs) {
+                        continue;
+                    }
+                    self.check_norm(
+                        &norm(&name),
+                        &format!("{shown} (also named {})", display_path(&name)),
+                    )?;
+                }
+                Ok(())
+            }
+            Err(()) => {
+                // One name, and the list failed: nothing else to protect.
+                // More than one name, and the list failed: refuse, because an
+                // unseen name may be protected.
+                if link_count(abs).unwrap_or(2) > 1 {
+                    Err(Fail::Refused(format!(
+                        "Refused: {shown} has another name that could not be checked."
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(long_path(path))
+        .map(|m| m.is_file())
+        .unwrap_or(false)
+}
+
+/// How many names this file has, if the file can be opened for reading.
+fn link_count(path: &Path) -> Option<u32> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(7)
+        .open(long_path(path))
+        .ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle stays open for the call; `info` is a plain out-struct.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
+    Some(info.nNumberOfLinks.max(1))
+}
+
+/// Every name of `path`, as a full path. The names Windows returns are
+/// relative to the volume, without a drive letter.
+fn hard_link_names(path: &Path) -> Result<Vec<PathBuf>, ()> {
+    use windows::Win32::Storage::FileSystem::{FindClose, FindFirstFileNameW, FindNextFileNameW};
+    let wide = wide_path(&long_path(path));
+    let mut buf = vec![0u16; 512];
+    let handle = loop {
+        let mut len = buf.len() as u32;
+        // SAFETY: `wide` is NUL-terminated; `buf` lives for the call; the handle is closed below.
+        match unsafe {
+            FindFirstFileNameW(
+                windows::core::PCWSTR(wide.as_ptr()),
+                0,
+                &mut len,
+                windows::core::PWSTR(buf.as_mut_ptr()),
+            )
+        } {
+            Ok(handle) => break handle,
+            Err(e) if more_data(&e) && buf.len() < 32_768 => buf.resize(buf.len() * 2, 0),
+            Err(_) => return Err(()),
+        }
+    };
+    let mut names = Vec::new();
+    // The first name is already in `buf`. `len` was updated by the successful call,
+    // but the buffer may have been the one that fit, so read until the NUL.
+    names.push(full_link_name(path, &name_from_buf(&buf, buf.len() as u32)));
+    let listed = loop {
+        let mut len = buf.len() as u32;
+        // SAFETY: same handle and buffer as the first call.
+        match unsafe { FindNextFileNameW(handle, &mut len, windows::core::PWSTR(buf.as_mut_ptr())) }
+        {
+            Ok(()) => names.push(full_link_name(path, &name_from_buf(&buf, len))),
+            Err(e) if more_data(&e) && buf.len() < 32_768 => buf.resize(buf.len() * 2, 0),
+            Err(e) if no_more_names(&e) => break Ok(()),
+            Err(_) => break Err(()),
+        }
+    };
+    // SAFETY: `handle` came from FindFirstFileNameW and is closed once.
+    let _ = unsafe { FindClose(handle) };
+    listed?;
+    if names.is_empty() {
+        Err(())
+    } else {
+        Ok(names)
+    }
+}
+
+fn win32(err: &windows::core::Error) -> u32 {
+    (err.code().0 as u32) & 0xFFFF
+}
+
+fn more_data(err: &windows::core::Error) -> bool {
+    win32(err) == 234
+}
+
+fn no_more_names(err: &windows::core::Error) -> bool {
+    matches!(win32(err), 18 | 38)
+}
+
+fn name_from_buf(buf: &[u16], len: u32) -> String {
+    let end = (len as usize).min(buf.len());
+    let end = buf[..end].iter().position(|&c| c == 0).unwrap_or(end);
+    String::from_utf16_lossy(&buf[..end])
+}
+
+fn full_link_name(original: &Path, link_name: &str) -> PathBuf {
+    let trimmed = link_name.trim_start_matches('\\');
+    if link_name.as_bytes().get(1) == Some(&b':') {
+        return PathBuf::from(link_name);
+    }
+    if let Some(letter) = drive_letter(original) {
+        return PathBuf::from(format!("{letter}:\\{trimmed}"));
+    }
+    let shown = display_path(original);
+    let parts: Vec<&str> = shown.trim_start_matches('\\').split('\\').collect();
+    if shown.starts_with("\\\\") && parts.len() >= 2 {
+        return PathBuf::from(format!("\\\\{}\\{}\\{trimmed}", parts[0], parts[1]));
+    }
+    original.to_path_buf()
 }
 
 /// Is this a junction, symbolic link or other reparse point?
@@ -487,6 +629,48 @@ mod tests {
         assert!(g.check_path(&protected).is_err());
 
         std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Another name for a protected file is still that file. Shredding the
+    /// allowed name would overwrite the protected bytes.
+    #[test]
+    fn a_hard_link_to_a_protected_file_is_refused() {
+        let base = std::env::temp_dir().join(format!(
+            "shredforge-hardlink-guard-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let protected = base.join("Protected");
+        let plain = base.join("Plain");
+        std::fs::create_dir_all(&protected).unwrap();
+        std::fs::create_dir_all(&plain).unwrap();
+        let secret = protected.join("keep.txt");
+        std::fs::write(&secret, b"keep-me").unwrap();
+        let alias = plain.join("alias.txt");
+        std::fs::hard_link(&secret, &alias).unwrap();
+
+        let names = hard_link_names(&alias).expect("hard link names");
+        assert!(
+            names.iter().any(|n| norm(n) == norm(&secret)),
+            "other name missing: {names:?}"
+        );
+
+        let g = Guard::new(&GuardPaths {
+            windows: Some(protected.clone()),
+            ..Default::default()
+        });
+        let err = g.check_path(&alias).unwrap_err();
+        assert!(matches!(err, Fail::Refused(_)), "{err}");
+        assert!(g.check_path(&secret).is_err());
+        // A second name whose other names are also allowed is still fine.
+        let free = plain.join("free.txt");
+        std::fs::write(&free, b"free").unwrap();
+        let free_alias = plain.join("free-alias.txt");
+        std::fs::hard_link(&free, &free_alias).unwrap();
+        assert!(g.check_path(&free_alias).is_ok());
+        assert_eq!(std::fs::read(&secret).unwrap(), b"keep-me");
+
         std::fs::remove_dir_all(&base).unwrap();
     }
 

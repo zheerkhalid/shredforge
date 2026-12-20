@@ -193,7 +193,8 @@ ShredForge destroys what you point it at. It does not know about:
   with it.
 - **Hard links**: if a file has a second name elsewhere, both names share
   the same data, and that data is overwritten. The other name stays behind as
-  an empty file; the report tells you when this happened.
+  an empty file; the report tells you when this happened. If any of those
+  names is a protected path, the file is refused and nothing is overwritten.
 
 If all of that matters for what you are protecting, the reliable order is:
 encrypt the drive, shred what you no longer need, wipe free space now and
