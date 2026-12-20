@@ -147,18 +147,18 @@ Pick one per job, or set a default. One random pass is the default and is enough
 | British HMG IS5 Baseline | 1 + verify |
 | Russian GOST R 50739-95 | 2 |
 | British HMG IS5 Enhanced | 3 + verify |
-| US DoD 5220.22-M | 3 |
-| US Army AR 380-19 | 3 |
-| US Air Force AFSSI-5020 | 3 |
+| US DoD 5220.22-M | 3 + verify |
+| US Army AR 380-19 | 3 + verify |
+| US Air Force AFSSI-5020 | 3 + verify |
 | US DoD 5220.22-M ECE | 7 |
-| Canadian RCMP TSSIT OPS-II | 7 |
+| Canadian RCMP TSSIT OPS-II | 7 + verify |
 | German VSITR | 7 |
 | Bruce Schneier's method | 7 |
 | Pfitzner's method | 33 |
 | Peter Gutmann's method | 35 |
 | Custom | your own pass list |
 
-Each is implemented with its commonly cited pass sequence. Where published sources disagree, the choice is noted in [`docs/HOW-IT-WORKS.md`](docs/HOW-IT-WORKS.md). ShredForge is not certified against any of these standards.
+Each is implemented with its commonly cited pass sequence. "+ verify" means the algorithm asks for the result to be read back, so ShredForge always verifies with it. Where published sources disagree, the choice is noted in [`docs/HOW-IT-WORKS.md`](docs/HOW-IT-WORKS.md). ShredForge is not certified against any of these standards.
 
 ## 🖼️ Screenshots
 
