@@ -9,7 +9,9 @@
 
 use crate::core::{guard_write, io_message, Fail};
 use crate::device::{file_read_exact_at, file_write_all_at, BlockDevice};
-use crate::drives::{ioctl, Topology, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX};
+use crate::drives::{
+    disk_facts, extents_of, ioctl, Identity, Topology, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+};
 use crate::safety;
 use std::fs::File;
 use std::io;
@@ -97,12 +99,19 @@ fn sector_of(file: &File) -> u32 {
 
 impl RawDevice {
     /// Locks, dismounts and opens a volume for overwriting.
-    pub fn open_volume(letter: char) -> Result<RawDevice, Fail> {
+    /// `expected` is what the user agreed to erase.
+    pub fn open_volume(letter: char, expected: &Identity) -> Result<RawDevice, Fail> {
         guard_write()?;
         let topo = Topology::real();
         safety::check_volume_wipe(&topo, letter)?;
         let letter = letter.to_ascii_uppercase();
+        safety::check_same(expected, topo.volume_identity(letter).as_ref())?;
         let file = lock_and_dismount(letter)?;
+        // The letter could have moved since: ask the locked volume itself.
+        let place = extents_of(&file);
+        if expected.volume.as_ref().map(|v| &v.extents) != Some(&place) {
+            return Err(Fail::Refused(safety::CHANGED.into()));
+        }
         let len = length_of(&file).map_err(|e| {
             Fail::Error(format!(
                 "Could not read the size of {letter}: {}",
@@ -121,10 +130,12 @@ impl RawDevice {
 
     /// Locks and dismounts every lettered volume on the disk, then opens the
     /// disk itself for overwriting.
-    pub fn open_disk(number: u32) -> Result<RawDevice, Fail> {
+    /// `expected` is what the user agreed to erase.
+    pub fn open_disk(number: u32, expected: &Identity) -> Result<RawDevice, Fail> {
         guard_write()?;
         let topo = Topology::real();
         safety::check_disk_wipe(&topo, number)?;
+        safety::check_same(expected, topo.disk_identity(number).as_ref())?;
         let mut locks = Vec::new();
         for v in topo.volumes_on_disk(number) {
             // Each volume is checked on its own as well.
@@ -143,6 +154,12 @@ impl RawDevice {
                 ))
             }
         })?;
+        // The last look before the first write, on the very handle that writes.
+        let now = Identity {
+            disks: vec![disk_facts(number, &file)],
+            volume: None,
+        };
+        safety::check_same(expected, Some(&now))?;
         let len = length_of(&file).map_err(|e| {
             Fail::Error(format!(
                 "Could not read the size of disk {number}: {}",
@@ -166,7 +183,7 @@ impl RawDevice {
                 .and_then(|_| file_write_all_at(&dev.file, tail, &zeros[..(len - tail) as usize]))
                 .map_err(|e| {
                     Fail::Error(format!(
-                        "Disk {number} could not be written: {}",
+                        "Disk {number} could not be written: {} Its partition table may already be gone.",
                         io_message(&e)
                     ))
                 })?;

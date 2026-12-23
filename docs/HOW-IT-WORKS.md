@@ -25,7 +25,8 @@ For every file, in this order:
    After every pass Windows is told to flush the data to the drive.
 4. The unused tail of the file's last cluster (the "cluster tip") is
    overwritten too. It can hold bytes of an older, longer version of the file.
-5. If verification is on, the last pass is read back and compared.
+5. If verification is on, the last pass is read back from the drive (not from
+   Windows' file cache) and compared.
 6. The file is cut to zero length and its dates are set to 1 January 1980.
 7. The name is replaced several times by random names of the same length, so
    the old name is overwritten in the folder's records.
@@ -35,7 +36,14 @@ Folders are emptied first; then their dates are reset, and they are renamed
 and removed the same way.
 
 **Links are never followed.** If a folder contains a junction or a symbolic
-link, the link is removed and whatever it points to is left alone.
+link, the link is removed and whatever it points to is left alone. Files and
+folders in OneDrive are not links, although Windows marks them in a similar
+way: they are overwritten like any other. A file that is only online is
+downloaded by Windows when it is opened.
+
+**The Recycle Bin** keeps two files for every deleted item: the data and a
+small record. The data is shredded first, and the record only when the data is
+gone, so an item that was in use stays visible in the bin.
 
 **Files in use** cannot be overwritten. They are reported and left untouched.
 You can ask ShredForge to offer them again after your next sign-in; it then
@@ -121,7 +129,11 @@ Afterwards Windows will ask to format it.
 partition and the partition table. Afterwards the disk is uninitialised.
 
 Both need administrator rights; ShredForge asks for them only when you start
-such a job. Verification reads back either a few hundred samples spread over
+such a job. A drive letter or disk number can belong to another drive a
+moment later, so ShredForge remembers which drive you confirmed (model, serial
+number, size, partition table and volume) and compares all of it with the
+opened drive before the first write. If anything differs, nothing is written.
+Verification reads back either a few hundred samples spread over
 the device or everything, as you choose.
 
 ## What ShredForge refuses, always
@@ -134,6 +146,7 @@ off:
 - the Windows folder and the Program Files folders, with everything inside;
 - your profile folder as a whole, the folder holding all profiles, and
   anything inside another user's profile;
+- the partition this PC starts from, and the disk it is on;
 - drive roots as "folders" (wipe the volume instead);
 - any path that turns out to be inside one of these after following links.
 
@@ -212,6 +225,8 @@ A scheduled job does not ask each time, which is the point of it. You
 confirm once, when you create the schedule (for a folder, by typing SHRED).
 What it means in practice:
 
+- A schedule for a folder remembers the volume the folder is on. If another
+  drive has that letter when the job starts, the job is refused.
 - Each schedule is one task in Windows Task Scheduler, for your account
   only and with ordinary rights. The task only names the schedule; what the
   job does is read from ShredForge's own list when it runs. Remove or switch
@@ -250,7 +265,8 @@ ShredForge.exe --list-methods | --list-drives
 Without `--yes`, `--shred` opens the window with the items listed and asks.
 `--dry-run` reports what would happen and touches nothing. Exit codes: 0
 done, 1 done with problems, 2 bad command line, 3 refused by a safety rule,
-4 cancelled, 5 administrator rights needed, 6 failed.
+4 cancelled, 5 administrator rights needed, 6 failed. Put paths that contain
+spaces in quotes. Jobs on the command line cannot be combined with `--demo`.
 
 ## The Explorer menu
 

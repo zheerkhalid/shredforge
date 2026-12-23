@@ -1,6 +1,6 @@
 [package]
 name = "shredforge"
-version = "1.1.1"
+version = "1.2.0"
 edition = "2021"
 description = "A careful secure shredder for Windows: files, folders, free space, partitions and whole disks"
 authors = ["Zheer Khalid (https://zheer.dev)"]

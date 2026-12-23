@@ -42,6 +42,7 @@ pub fn topology() -> Topology {
         removable: bus == "USB",
         is_boot: number == 0,
         sector_size: 512,
+        layout: String::new(),
     };
     let mut c = vol('C', "Windows", "NTFS", 476 * GB, 183 * GB, 0, Media::Ssd);
     c.is_system = true;
@@ -176,6 +177,7 @@ pub fn schedules() -> Vec<Schedule> {
         method: method.into(),
         enabled,
         created: "2026-09-02 18:20:11".into(),
+        volume: 0,
         exe: String::new(),
     };
     vec![
@@ -215,7 +217,8 @@ pub fn bin_items() -> Vec<BinItem> {
         deleted: deleted.into(),
         is_folder,
         data: None,
-        info: None,
+        // An invented place, so that the rows can be ticked.
+        info: Some(format!("{}:\\$Recycle.Bin\\demo\\{original}", &original[..1]).into()),
     };
     vec![
         item(

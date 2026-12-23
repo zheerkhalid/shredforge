@@ -30,6 +30,10 @@ impl BinItem {
             .next()
             .unwrap_or(&self.original)
     }
+    /// What tells this item apart from the others in the bin.
+    pub fn key(&self) -> Option<&PathBuf> {
+        self.info.as_ref().or(self.data.as_ref())
+    }
     /// The real files to shred for this item.
     pub fn paths(&self) -> Vec<PathBuf> {
         self.data.iter().chain(self.info.iter()).cloned().collect()

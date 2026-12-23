@@ -55,12 +55,51 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(dir: &Path) -> Settings {
-        let mut s: Settings = std::fs::read_to_string(dir.join("settings.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+        Settings::load_reporting(dir).0
+    }
+
+    /// Like [`Settings::load`]; the text says what was wrong with the file.
+    /// What cannot be used is replaced by defaults, everything else is kept,
+    /// and a copy of the damaged file stays in the folder.
+    pub fn load_reporting(dir: &Path) -> (Settings, Option<String>) {
+        let bytes = match std::fs::read(dir.join("settings.json")) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (Settings::default(), None)
+            }
+            Err(e) => {
+                let text = format!("The settings could not be read ({e}); defaults are used.");
+                return (Settings::default(), Some(text));
+            }
+        };
+        let (mut s, note) = match serde_json::from_slice::<Settings>(&bytes) {
+            Ok(s) => (s, None),
+            Err(_) => {
+                let _ = std::fs::write(dir.join("settings.damaged.json"), &bytes);
+                let s = match serde_json::from_slice(&bytes) {
+                    Ok(serde_json::Value::Object(found)) => Settings::salvage(found),
+                    _ => Settings::default(),
+                };
+                (s, Some("The settings file was damaged. What could not be read was reset; the old file was kept as settings.damaged.json.".to_string()))
+            }
+        };
         s.rename_rounds = s.rename_rounds.min(10);
-        s
+        (s, note)
+    }
+
+    /// Takes over every field that is valid on its own.
+    fn salvage(found: serde_json::Map<String, serde_json::Value>) -> Settings {
+        let mut good = Settings::default();
+        for (key, value) in found {
+            let Ok(serde_json::Value::Object(mut all)) = serde_json::to_value(&good) else {
+                break;
+            };
+            all.insert(key, value);
+            if let Ok(s) = serde_json::from_value(serde_json::Value::Object(all)) {
+                good = s;
+            }
+        }
+        good
     }
 
     pub fn save(&self, dir: &Path) -> Result<(), String> {
@@ -69,7 +108,7 @@ impl Settings {
         }
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join("settings.json"), json)
+        crate::util::write_atomic(&dir.join("settings.json"), &json)
             .map_err(|e| format!("Could not save settings: {e}"))
     }
 
@@ -120,6 +159,27 @@ mod tests {
         assert_eq!(loaded.method, "random");
         std::fs::write(dir.join("settings.json"), "{{{").unwrap();
         assert_eq!(Settings::load(&dir), Settings::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_file_is_kept_and_its_good_parts_survive() {
+        let dir = std::env::temp_dir().join(format!("shredforge-damaged-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(Settings::load_reporting(&dir), (Settings::default(), None));
+        let text = r#"{"theme":"Purple","method":"dod","rename_rounds":7,"welcomed":true}"#;
+        std::fs::write(dir.join("settings.json"), text).unwrap();
+        let (s, note) = Settings::load_reporting(&dir);
+        assert!(note.unwrap().contains("settings.damaged.json"));
+        assert_eq!(s.theme, ThemeChoice::Dark);
+        assert_eq!(
+            (s.method.as_str(), s.rename_rounds, s.welcomed),
+            ("dod", 7, true)
+        );
+        s.save(&dir).unwrap();
+        let kept = std::fs::read_to_string(dir.join("settings.damaged.json")).unwrap();
+        assert_eq!(kept, text);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no temp file");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

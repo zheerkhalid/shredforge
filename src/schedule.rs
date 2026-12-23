@@ -82,13 +82,22 @@ pub struct Schedule {
     /// The copy of ShredForge the Windows task starts.
     #[serde(default)]
     pub exe: String,
+    /// The serial number of the volume the folder was on when the schedule was
+    /// made (0: unknown). A drive letter can belong to another drive later.
+    #[serde(default)]
+    pub volume: u32,
 }
 
 impl Schedule {
     pub fn new(what: What, when: When, hour: u8, minute: u8, method: &str) -> Schedule {
         let mut id = [0u8; 4];
         crate::method::os_random(&mut id);
+        let volume = match &what {
+            What::Contents { folder } => crate::drives::volume_serial(folder),
+            _ => 0,
+        };
         Schedule {
+            volume,
             id: id.iter().map(|b| format!("{b:02x}")).collect(),
             what,
             when,
@@ -132,6 +141,21 @@ impl Schedule {
             self.when_label().to_lowercase(),
             self.id
         )
+    }
+
+    /// Why this schedule must not run now, if it must not: the drive that has
+    /// the letter today is not the one the folder was chosen on.
+    pub fn other_drive(&self) -> Option<String> {
+        let What::Contents { folder } = &self.what else {
+            return None;
+        };
+        let now = crate::drives::volume_serial(folder);
+        (self.volume != 0 && now != self.volume).then(|| {
+            format!(
+                "Refused: {} is not on the drive this schedule was made for (another drive may have its letter now, or it is not connected). Nothing was shredded. If this is intended, remove the schedule and create it again.",
+                display_path(folder)
+            )
+        })
     }
 
     /// The job this schedule runs.
@@ -263,10 +287,19 @@ pub fn xml_escape(s: &str) -> String {
 
 /// The schedules kept in `dir` (the ShredForge data folder).
 pub fn load(dir: &Path) -> Vec<Schedule> {
-    std::fs::read_to_string(dir.join(FILE))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
+    let Ok(text) = std::fs::read_to_string(dir.join(FILE)) else {
+        return Vec::new();
+    };
+    if let Ok(list) = serde_json::from_str(&text) {
+        return list;
+    }
+    // Damaged: keep a copy, and every schedule that can still be read.
+    let _ = std::fs::write(dir.join("schedules.damaged.json"), &text);
+    serde_json::from_str::<Vec<serde_json::Value>>(&text)
         .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| serde_json::from_value(v).ok())
+        .collect()
 }
 
 pub fn save(dir: &Path, list: &[Schedule]) -> Result<(), String> {
@@ -275,7 +308,8 @@ pub fn save(dir: &Path, list: &[Schedule]) -> Result<(), String> {
     }
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let json = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join(FILE), json).map_err(|e| format!("Could not save the schedules: {e}"))
+    crate::util::write_atomic(&dir.join(FILE), &json)
+        .map_err(|e| format!("Could not save the schedules: {e}"))
 }
 
 fn schtasks_exe() -> PathBuf {
@@ -371,7 +405,44 @@ mod tests {
             enabled: true,
             created: "2026-11-24 10:00:00".into(),
             exe: String::new(),
+            volume: 0,
         }
+    }
+
+    #[test]
+    fn a_folder_on_another_drive_is_refused() {
+        let folder = std::env::temp_dir();
+        let mut s = Schedule::new(
+            What::Contents {
+                folder: folder.clone(),
+            },
+            When::Daily,
+            3,
+            0,
+            "random",
+        );
+        assert_ne!(s.volume, 0);
+        assert_eq!(s.other_drive(), None);
+        s.volume ^= 1;
+        assert!(s.other_drive().unwrap().contains("Nothing was shredded"));
+        // Schedules from before this check, and the other kinds of job.
+        s.volume = 0;
+        assert_eq!(s.other_drive(), None);
+        let bin = Schedule::new(What::RecycleBin, When::Daily, 3, 0, "random");
+        assert_eq!((bin.volume, bin.other_drive()), (0, None));
+    }
+
+    #[test]
+    fn a_damaged_list_keeps_what_can_be_read() {
+        let dir = std::env::temp_dir().join(format!("shredforge-sched-dmg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = sample(What::RecycleBin, When::Daily);
+        let text = format!("[{},{{\"id\":5}}]", serde_json::to_string(&good).unwrap());
+        std::fs::write(dir.join(FILE), &text).unwrap();
+        assert_eq!(load(&dir), [good]);
+        let kept = std::fs::read_to_string(dir.join("schedules.damaged.json")).unwrap();
+        assert_eq!(kept, text);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

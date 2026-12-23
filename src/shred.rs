@@ -13,8 +13,9 @@ use crate::core::{guard_write, io_message, is_sharing_violation, Control, Fail, 
 use crate::device::{file_read_exact_at, file_write_all_at};
 use crate::method::{Method, PassWriter, RandomStream};
 use crate::safety::Guard;
-use crate::util::{display_path, long_path, wide_path};
+use crate::util::{display_path, full_path, long_path, wide_path};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::File;
 use std::os::windows::fs::{FileTimesExt, MetadataExt, OpenOptionsExt};
@@ -50,6 +51,10 @@ pub struct ShredOptions {
     pub rename_rounds: u8,
     /// Walk and check everything, change nothing.
     pub dry_run: bool,
+    /// Items that are only shredded once another one is gone (item, the other
+    /// one). The Recycle Bin needs this: without its record a deleted file
+    /// that could not be shredded would vanish from the bin but stay on the drive.
+    pub only_after: HashMap<PathBuf, PathBuf>,
 }
 
 impl ShredOptions {
@@ -59,6 +64,7 @@ impl ShredOptions {
             verify: false,
             rename_rounds: 3,
             dry_run: false,
+            only_after: HashMap::new(),
         }
     }
 }
@@ -244,7 +250,7 @@ pub fn measure(paths: &[PathBuf], ctl: &Control) -> (u64, u64) {
         let Ok((attrs, len)) = attrs_of(path) else {
             return;
         };
-        if attrs & ATTR_REPARSE != 0 {
+        if attrs & ATTR_REPARSE != 0 && crate::safety::is_link(path) {
             return;
         }
         if attrs & ATTR_DIRECTORY != 0 {
@@ -303,8 +309,15 @@ impl Run<'_> {
         });
     }
 
-    /// Overwrites `len` bytes of an open file with every pass.
-    fn overwrite_handle(&mut self, file: &File, len: u64, cluster: u64) -> Result<(), Fail> {
+    /// Overwrites `len` bytes of an open file with every pass. `reader` is a
+    /// second handle for reading back, see [`open_uncached`].
+    fn overwrite_handle(
+        &mut self,
+        file: &File,
+        reader: Option<&File>,
+        len: u64,
+        cluster: u64,
+    ) -> Result<(), Fail> {
         let passes = self.opts.method.passes.len() as u32;
         self.p.passes = passes;
         let mut buf = vec![0u8; CHUNK.min(len.max(1) as usize)];
@@ -335,12 +348,16 @@ impl Run<'_> {
                 self.p.phase = "Verifying".into();
                 self.report();
                 let mut expect = vec![0u8; buf.len()];
+                let mut scratch = vec![0u8; CHUNK + 2 * READ_ALIGN];
                 let mut offset = 0u64;
                 while offset < len {
                     self.ctl.checkpoint()?;
                     let n = ((len - offset) as usize).min(buf.len());
                     writer.fill(offset, &mut expect[..n]);
-                    file_read_exact_at(file, offset, &mut buf[..n])?;
+                    match reader {
+                        Some(r) => read_uncached(r, offset, &mut buf[..n], &mut scratch)?,
+                        None => file_read_exact_at(file, offset, &mut buf[..n])?,
+                    }
                     self.summary.bytes_verified += n as u64;
                     if buf[..n] != expect[..n] {
                         let bad = (0..n).filter(|k| buf[*k] != expect[*k]).count() as u64;
@@ -374,28 +391,45 @@ impl Run<'_> {
         for (name, _) in list_streams(path) {
             let sp = stream_path(path, &name);
             {
-                let f = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .share_mode(0)
-                    .open(&sp)?;
+                let (f, reader) = self.open_for_overwrite(&sp)?;
                 let len = f.metadata()?.len();
-                self.overwrite_handle(&f, len, 1).map_err(fail_to_io)?;
+                self.overwrite_handle(&f, reader.as_ref(), len, 1)
+                    .map_err(fail_to_io)?;
                 f.set_len(0)?;
                 let _ = f.sync_all();
             }
             std::fs::remove_file(&sp)?;
             self.summary.streams += 1;
         }
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .share_mode(0)
-            .open(long_path(path))?;
+        let (file, reader) = self.open_for_overwrite(&long_path(path))?;
         let len = file.metadata()?.len();
-        self.overwrite_handle(&file, len, cluster)
+        self.overwrite_handle(&file, reader.as_ref(), len, cluster)
             .map_err(fail_to_io)?;
         Ok(file)
+    }
+
+    /// Opens a file for overwriting while nobody else has it open. When the
+    /// result is to be read back, a second handle that bypasses Windows' file
+    /// cache comes with it; where the file system offers none, the check has
+    /// to make do with an ordinary read.
+    fn open_for_overwrite(&self, path: &Path) -> std::io::Result<(File, Option<File>)> {
+        let open = |share: u32| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(share)
+                .open(path)
+        };
+        let file = open(0)?;
+        if !self.opts.verify {
+            return Ok((file, None));
+        }
+        // The first handle proved that the file is not in use. It has to make
+        // room for one that lets the reader in.
+        drop(file);
+        let file = open(1)?;
+        let reader = open_uncached(path).ok();
+        Ok((file, reader))
     }
 
     fn shred_file(&mut self, path: &Path, attrs: u32, size: u64) -> Result<(), Fail> {
@@ -427,7 +461,13 @@ impl Run<'_> {
         if attrs & ATTR_ENCRYPTED != 0 {
             notes.push("was EFS-encrypted");
         }
+        if crate::safety::is_cloud(path) {
+            notes.push(
+                "in a cloud folder: the online copy and its earlier versions are not touched",
+            );
+        }
         let before = self.p.done;
+        let written_before = self.summary.bytes_written;
         let streams_before = self.summary.streams;
         let mismatched_before = self.summary.bytes_mismatched;
         let mut links = 1;
@@ -440,8 +480,12 @@ impl Run<'_> {
             drop(file);
             // Stage 3 and 4: the name, then the entry itself.
             let last = scrub_name(path, self.opts.rename_rounds);
-            std::fs::remove_file(long_path(&last))
+            std::fs::remove_file(long_path(&last)).inspect_err(|_| {
+                // Keep the name the report speaks of.
+                let _ = std::fs::rename(long_path(&last), long_path(path));
+            })
         });
+        let touched = self.summary.bytes_written > written_before;
         // Whatever happened, the bar moves past this file. It never moves
         // back: alternate data streams have already been counted on top.
         self.p.done = self
@@ -482,6 +526,18 @@ impl Run<'_> {
                 Ok(())
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted && self.ctl.is_cancelled() => {
+                if attrs & (ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM) != 0 {
+                    set_attrs(path, attrs & 0x27);
+                }
+                if touched {
+                    self.item(
+                        path,
+                        ItemKind::File,
+                        size,
+                        ItemStatus::Failed,
+                        "Cancelled while it was being overwritten: the file is still there, but its contents are damaged. Shred it again to finish.".into(),
+                    );
+                }
                 Err(Fail::Cancelled)
             }
             Err(e) => {
@@ -507,7 +563,14 @@ impl Run<'_> {
                         ItemKind::File,
                         size,
                         ItemStatus::Failed,
-                        io_message(&e),
+                        if touched {
+                            format!(
+                                "{} Its contents are already overwritten, at least in part.",
+                                io_message(&e)
+                            )
+                        } else {
+                            io_message(&e)
+                        },
                     );
                 }
                 Ok(())
@@ -611,7 +674,7 @@ impl Run<'_> {
             let sp = stream_path(path, &name);
             if let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(&sp) {
                 let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-                let _ = self.overwrite_handle(&f, len, 1);
+                let _ = self.overwrite_handle(&f, None, len, 1);
                 let _ = f.set_len(0);
             }
             if std::fs::remove_file(&sp).is_ok() {
@@ -633,6 +696,8 @@ impl Run<'_> {
                 Ok(true)
             }
             Err(e) => {
+                // Keep the name the report speaks of.
+                let _ = std::fs::rename(long_path(&last), long_path(path));
                 self.item(
                     path,
                     ItemKind::Folder,
@@ -654,7 +719,7 @@ impl Run<'_> {
                 return Ok(());
             }
         };
-        if attrs & ATTR_REPARSE != 0 {
+        if attrs & ATTR_REPARSE != 0 && crate::safety::is_link(path) {
             self.remove_link(path, attrs);
             Ok(())
         } else if attrs & ATTR_DIRECTORY != 0 {
@@ -670,6 +735,38 @@ fn fail_to_io(f: Fail) -> std::io::Error {
         Fail::Cancelled => std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"),
         other => std::io::Error::other(other.to_string()),
     }
+}
+
+const READ_ALIGN: usize = 4096;
+
+/// Opens a file for reading past Windows' file cache, so that reading back
+/// what was just written asks the drive and not the computer's memory.
+fn open_uncached(path: &Path) -> std::io::Result<File> {
+    const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .custom_flags(FILE_FLAG_NO_BUFFERING)
+        .open(path)
+}
+
+/// Reads from a handle of [`open_uncached`], which only takes whole sectors
+/// at sector boundaries, in memory as well. `offset` is a multiple of `CHUNK`.
+fn read_uncached(
+    file: &File,
+    offset: u64,
+    buf: &mut [u8],
+    scratch: &mut [u8],
+) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let skip = scratch.as_ptr().align_offset(READ_ALIGN);
+    let want = buf.len().next_multiple_of(READ_ALIGN);
+    let part = &mut scratch[skip..skip + want];
+    if file.seek_read(part, offset)? < buf.len() {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    buf.copy_from_slice(&part[..buf.len()]);
+    Ok(())
 }
 
 fn path_exists(path: &Path) -> bool {
@@ -733,7 +830,7 @@ pub fn overwrite_in_place(
     ctl: &Control,
 ) -> Result<u64, Fail> {
     guard_write()?;
-    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let abs = full_path(path);
     guard.check_path(&abs)?;
     if crate::safety::is_link(&abs) {
         return Err(Fail::Refused("Refused: links are never followed.".into()));
@@ -772,7 +869,7 @@ pub fn shred_paths(
     let mut refused = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for p in paths {
-        let abs = std::path::absolute(p).unwrap_or_else(|_| p.clone());
+        let abs = full_path(p);
         if !seen.insert(crate::util::norm(&abs)) {
             continue;
         }
@@ -805,6 +902,11 @@ pub fn shred_paths(
         run.item(&path, kind, 0, ItemStatus::Refused, why);
     }
     for path in &allowed {
+        if let Some(other) = opts.only_after.get(path) {
+            if !opts.dry_run && path_exists(other) {
+                continue;
+            }
+        }
         match run.shred_any(path) {
             Ok(()) => {}
             Err(Fail::Cancelled) => {
@@ -846,6 +948,138 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(long_path(&self.0));
         }
+    }
+
+    #[test]
+    fn data_behind_a_foreign_reparse_tag_is_not_passed_off_as_a_link() {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::System::IO::DeviceIoControl;
+        // OneDrive marks its files with a reparse point that is no link. A tag
+        // of our own (not Microsoft's, not a name surrogate) stands in for it.
+        let t = Temp::new("tagged");
+        let f = t.path("tagged.txt");
+        std::fs::write(&f, secret(5000)).unwrap();
+        let mut request = Vec::new();
+        request.extend_from_slice(&0x0000_1234u32.to_le_bytes());
+        request.extend_from_slice(&4u16.to_le_bytes());
+        request.extend_from_slice(&[0; 2]);
+        request.extend_from_slice(&[7; 16]);
+        request.extend_from_slice(&[1; 4]);
+        {
+            let file = std::fs::OpenOptions::new().write(true).open(&f).unwrap();
+            // SAFETY: the handle and the request live through the call.
+            unsafe {
+                DeviceIoControl(
+                    HANDLE(file.as_raw_handle()),
+                    0x0009_00A4, // FSCTL_SET_REPARSE_POINT
+                    Some(request.as_ptr() as *const c_void),
+                    request.len() as u32,
+                    None,
+                    0,
+                    None,
+                    None,
+                )
+            }
+            .unwrap();
+        }
+        assert!(!crate::safety::is_link(&f));
+        // Nothing on this PC can open such a tag, so the file cannot be
+        // overwritten. That has to be said, not reported as a removed link.
+        let s = shred_paths(
+            &open_guard(),
+            std::slice::from_ref(&f),
+            &opts(vec![Pass::Random]),
+            &Control::new(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!((s.links, s.problems), (0, 1), "{:?}", s.items);
+        assert!(path_exists(&f));
+    }
+
+    #[test]
+    fn reading_back_past_the_file_cache_works() {
+        let t = Temp::new("uncached");
+        let f = t.path("f.bin");
+        let data = secret(CHUNK + 777);
+        std::fs::write(&f, &data).unwrap();
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .share_mode(1)
+            .open(&f)
+            .unwrap();
+        let file = open_uncached(&f).unwrap();
+        let mut scratch = vec![0u8; CHUNK + 2 * READ_ALIGN];
+        let mut back = vec![0u8; CHUNK];
+        read_uncached(&file, 0, &mut back, &mut scratch).unwrap();
+        assert_eq!(back, data[..CHUNK]);
+        read_uncached(&file, CHUNK as u64, &mut back[..777], &mut scratch).unwrap();
+        assert_eq!(back[..777], data[CHUNK..]);
+        assert!(read_uncached(&file, CHUNK as u64, &mut back[..800], &mut scratch).is_err());
+        drop(writer);
+    }
+
+    #[test]
+    fn a_neighbour_without_the_trailing_dot_survives() {
+        let t = Temp::new("dots");
+        let (plain, dotted) = (t.path("report"), t.path("report."));
+        std::fs::write(long_path(&plain), b"keep me").unwrap();
+        std::fs::write(long_path(&dotted), b"shred me").unwrap();
+        let s = shred_paths(
+            &open_guard(),
+            std::slice::from_ref(&dotted),
+            &opts(vec![Pass::Random]),
+            &Control::new(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!((s.files, s.problems), (1, 0));
+        assert_eq!(std::fs::read(long_path(&plain)).unwrap(), b"keep me");
+        assert!(!path_exists(&dotted));
+    }
+
+    #[test]
+    fn cancelling_inside_a_file_says_that_it_is_damaged() {
+        let t = Temp::new("cancel-inside");
+        let f = t.path("big.bin");
+        std::fs::write(&f, secret(3 * CHUNK)).unwrap();
+        let ctl = Control::new();
+        let s = shred_paths(
+            &open_guard(),
+            std::slice::from_ref(&f),
+            &opts(vec![Pass::Random]),
+            &ctl,
+            &mut |p| {
+                if p.done > 0 {
+                    ctl.cancel()
+                }
+            },
+        )
+        .unwrap();
+        assert!(s.cancelled && s.files == 0);
+        assert_eq!(s.items.len(), 1);
+        assert!(s.items[0].detail.contains("contents are damaged"));
+        assert!(path_exists(&f));
+    }
+
+    #[test]
+    fn a_record_stays_while_its_data_could_not_be_shredded() {
+        let t = Temp::new("pair");
+        let (data, info) = (t.path("$RAB12.txt"), t.path("$IAB12.txt"));
+        std::fs::write(&data, b"data").unwrap();
+        std::fs::write(&info, b"info").unwrap();
+        let mut o = opts(vec![Pass::Random]);
+        o.only_after.insert(info.clone(), data.clone());
+        let list = [data.clone(), info.clone()];
+        let run = |o: &ShredOptions| {
+            shred_paths(&open_guard(), &list, o, &Control::new(), &mut |_| {}).unwrap()
+        };
+        let busy = File::open(&data).unwrap();
+        assert_eq!(run(&o).in_use.len(), 1);
+        assert!(path_exists(&data) && path_exists(&info));
+        drop(busy);
+        assert_eq!(run(&o).files, 2);
+        assert!(!path_exists(&data) && !path_exists(&info));
     }
 
     fn secret(len: usize) -> Vec<u8> {

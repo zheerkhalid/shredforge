@@ -6,6 +6,7 @@ use shredforge::core::Control;
 use shredforge::drives::Topology;
 use shredforge::jobs::{self, JobOptions};
 use shredforge::method::Method;
+use shredforge::report::{JobKind, Outcome, Report};
 use shredforge::settings::Settings;
 use shredforge::ui::{self, Options};
 use shredforge::util::human_size;
@@ -185,6 +186,18 @@ fn run_schedule(id: &str) -> i32 {
         return 0;
     }
     let settings = Settings::load(&dir);
+    if let Some(why) = s.other_drive() {
+        eprintln!("{why}");
+        let mut report = Report::new(JobKind::Files, &s.what_label());
+        report.outcome = Outcome::Refused;
+        report.errors.push(why);
+        report.schedule = s.report_label();
+        report.finished = sys::timestamp();
+        if let Err(e) = report.save(&dir.join("reports"), settings.html_reports) {
+            eprintln!("The report could not be saved: {e}");
+        }
+        return report.outcome.exit_code();
+    }
     run_job(
         CliJob {
             job: s.job(settings.small_files),
@@ -232,6 +245,7 @@ fn run_job(cli: CliJob, schedule: Option<String>) -> i32 {
         verify_devices: cli.verify.unwrap_or(settings.verify_devices),
         rename_rounds: settings.rename_rounds,
         dry_run: cli.dry_run,
+        identity: None,
     };
     println!(
         "ShredForge: {} with {}",

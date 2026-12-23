@@ -199,12 +199,31 @@ pub fn wipe_free_space(
     match result {
         Ok(()) => {}
         Err(Fail::Cancelled) => out.cancelled = true,
+        // What else went wrong (a temporary folder left behind) must not get lost.
+        Err(Fail::Error(e)) => {
+            out.errors.insert(0, e);
+            return Err(Fail::Error(out.errors.join(" ")));
+        }
         Err(e) => return Err(e),
     }
     p.done = p.total;
     p.phase = "Done".into();
     progress(&p);
     Ok(out)
+}
+
+/// Windows keeps written data in memory first; an error while it goes to the
+/// drive means that part of the free space was not overwritten.
+fn note_flush(result: std::io::Result<()>, out: &mut FreeSpaceOutcome) {
+    if let Err(e) = result {
+        let text = format!(
+            "Part of the free space was not overwritten: {}",
+            io_message(&e)
+        );
+        if !out.errors.contains(&text) {
+            out.errors.push(text);
+        }
+    }
 }
 
 fn fill(
@@ -292,7 +311,7 @@ fn fill(
                 }
             }
         }
-        let _ = file.sync_data();
+        note_flush(file.sync_data(), out);
         files.push((file, len));
         out.big_files += 1;
     }
@@ -354,7 +373,7 @@ fn fill(
                 p.done = out.bytes_filled * i as u64 + position;
                 progress(p);
             }
-            let _ = file.sync_data();
+            note_flush(file.sync_data(), out);
         }
         out.passes_done = i as u32 + 1;
     }
@@ -367,6 +386,18 @@ fn fill(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_flush_is_a_problem() {
+        let mut out = FreeSpaceOutcome::default();
+        note_flush(Ok(()), &mut out);
+        assert!(out.errors.is_empty());
+        for _ in 0..3 {
+            note_flush(Err(std::io::Error::from_raw_os_error(1117)), &mut out);
+        }
+        assert_eq!(out.errors.len(), 1);
+        assert!(out.errors[0].contains("not overwritten"));
+    }
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

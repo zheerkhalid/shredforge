@@ -6,7 +6,7 @@ use super::theme::{self, pal, pal_ctx, regular, semibold, Icon};
 use super::widgets;
 use crate::cli::drive_root_letter;
 use crate::core::{Control, Progress};
-use crate::drives::{Media, Topology};
+use crate::drives::{Identity, Media, Topology};
 use crate::jobs::{Job, JobOptions};
 use crate::method::{Method, HONEST_NOTE};
 use crate::recycle::BinItem;
@@ -21,6 +21,7 @@ use eframe::egui::{
     self, vec2, Align, Align2, Color32, CornerRadius, Frame, Key, Layout, Margin, Rect, RichText,
     Sense, Stroke, TextureHandle, Ui,
 };
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -119,6 +120,8 @@ pub struct Confirm {
     pub button: String,
     /// The job is on flash storage: `(type, the drive accepts TRIM)`.
     pub flash: Option<(Media, bool)>,
+    /// Which drive the dialog is about, for jobs that erase a whole one.
+    pub identity: Option<Identity>,
 }
 
 pub struct Toast {
@@ -151,6 +154,12 @@ pub struct App {
     pub(super) free_letter: Option<char>,
     pub(super) bin: Vec<BinItem>,
     pub(super) bin_loaded: bool,
+    /// The deleted items that are ticked (by the place of their record or data).
+    pub(super) bin_picked: HashSet<PathBuf>,
+    /// The window was closed while a job runs: ask first.
+    close_open: bool,
+    /// Close the window as soon as the cancelled job has ended.
+    closing: bool,
     pub(super) reports: Vec<Report>,
     pub(super) report_open: usize,
     pub(super) custom_draft: String,
@@ -235,13 +244,14 @@ impl App {
         } else {
             sys::app_dir()
         };
-        let mut settings = if demo {
-            Settings {
+        let (mut settings, damaged) = if demo {
+            let s = Settings {
                 welcomed: true,
                 ..Default::default()
-            }
+            };
+            (s, None)
         } else {
-            Settings::load(&app_dir)
+            Settings::load_reporting(&app_dir)
         };
         if options.light {
             settings.theme = crate::settings::ThemeChoice::Light;
@@ -317,6 +327,9 @@ impl App {
             free_letter: None,
             bin: Vec::new(),
             bin_loaded: false,
+            bin_picked: HashSet::new(),
+            close_open: false,
+            closing: false,
             report_open: 0,
             running: None,
             done: None,
@@ -365,6 +378,9 @@ impl App {
             if options.screenshot.is_none() {
                 app.repoint_schedules(&exe);
             }
+        }
+        if let Some(text) = damaged {
+            app.toast(text, true);
         }
         app.apply_view(options.view.as_deref().unwrap_or(""));
         app
@@ -418,7 +434,16 @@ impl App {
                 self.free_letter = Some('D');
             }
             "drives" => self.tab = Tab::Drives,
-            "recycle" => self.tab = Tab::Recycle,
+            "recycle" => {
+                self.tab = Tab::Recycle;
+                if self.demo {
+                    // Show what ticking single items looks like.
+                    self.bin_picked = [0, 2, 5]
+                        .iter()
+                        .filter_map(|i| self.bin.get(*i)?.key().cloned())
+                        .collect();
+                }
+            }
             "reports" | "history" => {
                 self.tab = Tab::Reports;
                 self.report_open = 1;
@@ -436,7 +461,8 @@ impl App {
                     c.typed = "DISK 2".into();
                 }
             }
-            "progress" if self.demo => {
+            "progress" | "closing" if self.demo => {
+                self.close_open = view == "closing";
                 self.running = Some(Running {
                     title: "Shredding 7 items".into(),
                     kind: JobKind::Files,
@@ -511,7 +537,7 @@ impl App {
             if path.as_os_str().is_empty() {
                 continue;
             }
-            let path = std::path::absolute(&path).unwrap_or(path);
+            let path = crate::util::full_path(&path);
             if let Some(letter) = drive_root_letter(&path) {
                 self.tab = Tab::Drives;
                 if self.topo_loading {
@@ -586,6 +612,9 @@ impl App {
                 }
                 Msg::Bin(items) => {
                     self.bin = items;
+                    let there: HashSet<PathBuf> =
+                        self.bin.iter().filter_map(|i| i.key().cloned()).collect();
+                    self.bin_picked.retain(|p| there.contains(p));
                     self.bin_loaded = true;
                 }
                 Msg::Progress(p) => {
@@ -657,6 +686,7 @@ impl App {
             button: "Shred permanently".into(),
             job: job.clone(),
             flash: None,
+            identity: None,
         };
         match &job {
             Job::Files(paths) => {
@@ -706,20 +736,26 @@ impl App {
                         "This job contains folders or many files. Type SHRED to confirm.".into();
                 }
             }
-            Job::RecycleBin => {
-                if self.bin.is_empty() {
+            Job::BinItems(items) => {
+                if items.is_empty() {
                     self.toast("The Recycle Bin is empty.", false);
                     return;
                 }
-                let bytes: u64 = self.bin.iter().map(|i| i.size).sum();
-                c.title = "Shred the Recycle Bin?".into();
+                let bytes: u64 = items.iter().map(|i| i.size).sum();
+                c.title = if items.len() == self.bin.len() {
+                    "Shred the Recycle Bin?".into()
+                } else {
+                    format!(
+                        "Shred {} from the Recycle Bin?",
+                        plural(items.len() as u64, "item", "items")
+                    )
+                };
                 c.intro = format!(
                     "{} ({}) will be overwritten and deleted instead of merely emptied. This cannot be undone.",
-                    plural(self.bin.len() as u64, "deleted item", "deleted items"),
+                    plural(items.len() as u64, "deleted item", "deleted items"),
                     human_size(bytes)
                 );
-                c.lines = self
-                    .bin
+                c.lines = items
                     .iter()
                     .map(|i| format!("{}  ({})", i.original, human_size(i.size)))
                     .collect();
@@ -786,6 +822,7 @@ impl App {
                     // Whole-device wipes: only the advice about extra passes applies.
                     c.flash = Some((Media::Ssd, false));
                 }
+                c.identity = self.topo.volume_identity(v.letter);
                 c.expect = Some(v.letter.to_string());
                 c.prompt = format!("Type the drive letter {} to confirm.", v.letter);
                 c.button = format!("Wipe volume {}:", v.letter);
@@ -833,19 +870,21 @@ impl App {
                     c.notes.push(crate::jobs::SSD_DEVICE_NOTE.into());
                     c.flash = Some((Media::Ssd, false));
                 }
+                c.identity = self.topo.disk_identity(d.number);
                 c.expect = Some(format!("DISK {}", d.number));
                 c.prompt = format!("Type DISK {} to confirm.", d.number);
                 c.button = format!("Wipe disk {}", d.number);
             }
-            Job::Image { .. } | Job::Contents { .. } => return,
+            Job::RecycleBin | Job::Image { .. } | Job::Contents { .. } => return,
         }
         c.facts.insert(0, ("Algorithm".into(), method.name.clone()));
         self.confirm = Some(c);
         self.done = None;
     }
 
-    fn job_options(&self) -> JobOptions {
+    fn job_options(&self, identity: Option<Identity>) -> JobOptions {
         JobOptions {
+            identity,
             method: self.current_method(),
             verify_files: self.verify_files,
             verify_devices: self.settings.verify_devices,
@@ -855,7 +894,7 @@ impl App {
     }
 
     /// Runs a confirmed job in the background.
-    fn start(&mut self, ctx: &egui::Context, job: Job) {
+    fn start(&mut self, ctx: &egui::Context, job: Job, identity: Option<Identity>) {
         if job.needs_admin() && !self.elevated && !self.demo {
             // Raw access needs administrator rights: restart elevated on the
             // Drives page. The job is confirmed again there.
@@ -867,7 +906,11 @@ impl App {
         }
         let title = match &job {
             Job::Files(p) => format!("Shredding {}", plural(p.len() as u64, "item", "items")),
-            Job::RecycleBin => "Shredding the Recycle Bin".into(),
+            Job::BinItems(items) if items.len() < self.bin.len() => format!(
+                "Shredding {} from the Recycle Bin",
+                plural(items.len() as u64, "item", "items")
+            ),
+            Job::BinItems(_) | Job::RecycleBin => "Shredding the Recycle Bin".into(),
             Job::FreeSpace { letter, .. } => format!("Wiping free space on {letter}:"),
             other => format!("Wiping {}", other.title(&self.topo)),
         };
@@ -932,7 +975,7 @@ impl App {
             });
             return;
         }
-        let opts = self.job_options();
+        let opts = self.job_options(identity);
         std::thread::spawn(move || {
             let mut last = Instant::now() - Duration::from_secs(1);
             let mut last_key = (String::new(), 0u32);
@@ -967,6 +1010,11 @@ impl App {
         self.selected = None;
         self.report_open = 0;
         self.done = Some(report);
+        if std::mem::take(&mut self.closing) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        self.close_open = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
             egui::UserAttentionType::Informational,
         ));
@@ -1195,6 +1243,8 @@ impl App {
             if let Err(e) = result {
                 eprintln!("screenshot failed: {e}");
             }
+            // The pretend job of a screenshot must not hold up the exit.
+            self.running = None;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             self.shot = None;
             return;
@@ -1389,6 +1439,10 @@ impl App {
                         );
                     }
                     if resp.clicked() && !locked {
+                        if tab == Tab::Recycle {
+                            // Files may have been deleted since the last look.
+                            self.reload_topology(ctx);
+                        }
                         if matches!(tab, Tab::Reports | Tab::Schedule) && !self.demo {
                             // Scheduled runs write reports while the window is open.
                             self.reports = crate::report::load_all(&self.app_dir.join("reports"));
@@ -1566,11 +1620,66 @@ impl App {
         match decision {
             Some(true) => {
                 if let Some(c) = self.confirm.take() {
-                    self.start(ctx, c.job);
+                    self.start(ctx, c.job, c.identity);
                 }
             }
             Some(false) => self.confirm = None,
             None => {}
+        }
+    }
+
+    /// Closing the window ends a running job, so that is asked first: a wipe
+    /// can have run for hours.
+    fn close_dialog(&mut self, ctx: &egui::Context) {
+        if self.running.is_some()
+            && self.shot.is_none()
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if !self.closing {
+                if self.mini {
+                    self.set_mini(ctx, false);
+                }
+                self.close_open = true;
+            }
+        }
+        if !self.close_open {
+            return;
+        }
+        let p = pal_ctx(ctx);
+        let mut decision: Option<bool> = None;
+        let modal = egui::Modal::new(egui::Id::new("close-job"))
+            .frame(modal_frame(ctx, 22))
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label(RichText::new("A job is still running").font(semibold(19.0)));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Closing ShredForge cancels it. What was shredded so far stays shredded. A file or drive that is being overwritten at this moment is left damaged but not completely erased.")
+                            .color(p.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(10.0);
+                widgets::right_row(ui, 36.0, |ui| {
+                    if widgets::danger_button(ui, "Cancel the job and close", true).clicked() {
+                        decision = Some(true);
+                    }
+                    if widgets::ghost_button(ui, "Keep running").clicked() {
+                        decision = Some(false);
+                    }
+                });
+            });
+        if modal.should_close() && decision.is_none() {
+            decision = Some(false);
+        }
+        if let Some(close) = decision {
+            self.close_open = false;
+            if let (true, Some(r)) = (close, &self.running) {
+                self.closing = true;
+                r.ctl.set_paused(false);
+                r.ctl.cancel();
+            }
         }
     }
 
@@ -1950,6 +2059,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
 
+        self.close_dialog(ctx);
         if self.mini {
             self.mini_ui(ctx);
             self.toasts_ui(ctx);

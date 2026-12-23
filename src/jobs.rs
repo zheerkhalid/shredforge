@@ -4,13 +4,15 @@
 
 use crate::core::{guard_write, Control, Fail, Progress, Verify};
 use crate::device::{wipe_device, BlockDevice, ImageDevice};
-use crate::drives::{Media, Topology};
+use crate::drives::{Identity, Media, Topology};
 use crate::freespace::{wipe_free_space, FreeSpaceOptions};
 use crate::method::Method;
+use crate::recycle::BinItem;
 use crate::report::{DeviceInfo, JobKind, Outcome, Report};
 use crate::safety::{self, Guard};
 use crate::shred::{shred_paths, ShredOptions};
 use crate::util::{display_path, human_size, plural};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -18,8 +20,10 @@ use std::time::Instant;
 pub enum Job {
     /// Files and folders.
     Files(Vec<PathBuf>),
-    /// Everything in the current user's Recycle Bin.
+    /// Everything that is in the current user's Recycle Bin when the job runs.
     RecycleBin,
+    /// Exactly these deleted items: the ones that were shown and confirmed.
+    BinItems(Vec<BinItem>),
     /// The free space of a volume.
     FreeSpace { letter: char, small_files: bool },
     /// A whole volume, overwritten raw.
@@ -40,6 +44,10 @@ pub struct JobOptions {
     pub verify_devices: Verify,
     pub rename_rounds: u8,
     pub dry_run: bool,
+    /// The drive a volume or disk wipe was confirmed for. The job is refused
+    /// when the letter or number leads to another one by then. `None`: the
+    /// drive that is there when the job starts.
+    pub identity: Option<Identity>,
 }
 
 impl JobOptions {
@@ -50,6 +58,7 @@ impl JobOptions {
             verify_devices: Verify::Sample,
             rename_rounds: 3,
             dry_run: false,
+            identity: None,
         }
     }
 
@@ -111,7 +120,7 @@ impl Job {
     pub fn kind(&self) -> JobKind {
         match self {
             Job::Files(_) => JobKind::Files,
-            Job::RecycleBin => JobKind::RecycleBin,
+            Job::RecycleBin | Job::BinItems(_) => JobKind::RecycleBin,
             Job::FreeSpace { .. } => JobKind::FreeSpace,
             Job::Volume { .. } => JobKind::Volume,
             Job::Disk { .. } => JobKind::Disk,
@@ -129,7 +138,7 @@ impl Job {
         match self {
             Job::Files(paths) if paths.len() == 1 => display_path(&paths[0]),
             Job::Files(paths) => format!("{} chosen", plural(paths.len() as u64, "item", "items")),
-            Job::RecycleBin => "Recycle Bin".into(),
+            Job::RecycleBin | Job::BinItems(_) => "Recycle Bin".into(),
             Job::FreeSpace { letter, .. } => format!("Free space on {letter}:"),
             Job::Volume { letter } => topo
                 .volume(*letter)
@@ -149,7 +158,7 @@ impl Job {
 /// itself must be an ordinary folder that the safety rules allow to be
 /// shredded; a link is refused rather than followed.
 pub fn contents_of(guard: &Guard, folder: &std::path::Path) -> Result<Vec<PathBuf>, Fail> {
-    let abs = std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let abs = crate::util::full_path(folder);
     guard.check_path(&abs)?;
     if safety::is_link(&abs) {
         return Err(Fail::Refused(
@@ -201,8 +210,66 @@ fn apply_fail(report: &mut Report, fail: Fail) {
     }
 }
 
+/// Shreds deleted items: the data first, then the record that lists it in the
+/// bin, and the record only if the data is really gone.
+fn run_bin(
+    items: &[BinItem],
+    guard: &Guard,
+    topo: &Topology,
+    opts: &JobOptions,
+    ctl: &Control,
+    progress: &mut dyn FnMut(&Progress),
+    report: &mut Report,
+) {
+    let there = |p: &PathBuf| std::fs::symlink_metadata(crate::util::long_path(p)).is_ok();
+    // Restored or emptied since the list was made: nothing to do for those.
+    let left: Vec<&BinItem> = items
+        .iter()
+        .filter(|i| i.paths().iter().any(there))
+        .collect();
+    report.title = format!(
+        "Recycle Bin: {}",
+        plural(left.len() as u64, "deleted item", "deleted items")
+    );
+    if left.len() < items.len() {
+        report.notes.push(format!(
+            "{} no longer in the Recycle Bin and left out.",
+            if items.len() - left.len() == 1 {
+                "1 item was".to_string()
+            } else {
+                format!("{} items were", items.len() - left.len())
+            }
+        ));
+    }
+    let paths: Vec<PathBuf> = left
+        .iter()
+        .flat_map(|i| i.paths())
+        .filter(|p| there(p))
+        .collect();
+    let pairs = left
+        .iter()
+        .filter_map(|i| Some((i.info.clone()?, i.data.clone()?)))
+        .collect();
+    run_files_after(&paths, pairs, guard, topo, opts, ctl, progress, report);
+}
+
 fn run_files(
     paths: &[PathBuf],
+    guard: &Guard,
+    topo: &Topology,
+    opts: &JobOptions,
+    ctl: &Control,
+    progress: &mut dyn FnMut(&Progress),
+    report: &mut Report,
+) {
+    let none = HashMap::new();
+    run_files_after(paths, none, guard, topo, opts, ctl, progress, report);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_files_after(
+    paths: &[PathBuf],
+    only_after: HashMap<PathBuf, PathBuf>,
     guard: &Guard,
     topo: &Topology,
     opts: &JobOptions,
@@ -215,6 +282,7 @@ fn run_files(
         verify: opts.files_verified(),
         rename_rounds: opts.rename_rounds,
         dry_run: opts.dry_run,
+        only_after,
     };
     match shred_paths(guard, paths, &shred_opts, ctl, progress) {
         Ok(s) => {
@@ -226,7 +294,7 @@ fn run_files(
             report.bytes_written = s.bytes_written;
             report.items_not_listed = s.items_not_listed;
             report.hard_linked = s.hard_linked;
-            if shred_opts.verify && !opts.dry_run {
+            if shred_opts.verify && !opts.dry_run && s.files_verified + s.files_mismatched > 0 {
                 report.files_verified = s.files_verified;
                 report.files_mismatched = s.files_mismatched;
                 report.verification =
@@ -296,13 +364,30 @@ pub fn verification_line(matched: u64, mismatched: u64, bytes: u64) -> String {
 
 fn run_device(
     dev: &mut dyn BlockDevice,
+    // Opening a disk already removes its partition table.
+    opening_wrote: bool,
     name: &str,
     opts: &JobOptions,
     ctl: &Control,
     progress: &mut dyn FnMut(&Progress),
     report: &mut Report,
 ) {
-    match wipe_device(dev, name, &opts.method, opts.device_verify(), ctl, progress) {
+    let mut overwritten = 0;
+    let mut watch = |p: &Progress| {
+        if p.phase == "Overwriting" {
+            overwritten = p.done;
+        }
+        progress(p);
+    };
+    let result = wipe_device(
+        dev,
+        name,
+        &opts.method,
+        opts.device_verify(),
+        ctl,
+        &mut watch,
+    );
+    match result {
         Ok(out) => {
             report.bytes_written = out.bytes_written;
             report.verification = out.verify.describe();
@@ -323,8 +408,25 @@ fn run_device(
             }
             report.errors.extend(out.errors);
         }
-        Err(f) => apply_fail(report, f),
+        Err(f) => {
+            report.bytes_written = overwritten;
+            if overwritten > 0 || opening_wrote {
+                report.notes.push(
+                    "The job stopped before the end. What was on the device can no longer be used, but parts of it may still be recoverable: run the job again to finish.".into(),
+                );
+            }
+            apply_fail(report, f)
+        }
     }
+}
+
+/// Is the drive still the one that was confirmed? Returns what the engine has
+/// to find when it opens it.
+fn confirmed(opts: &JobOptions, now: Option<Identity>) -> Result<Identity, Fail> {
+    if let Some(expected) = &opts.identity {
+        safety::check_same(expected, now.as_ref())?;
+    }
+    now.ok_or_else(|| Fail::Refused(safety::CHANGED.into()))
 }
 
 /// Runs a job against the real machine and returns its report. Never panics
@@ -364,12 +466,13 @@ pub fn run_with(
         Job::Files(paths) => run_files(paths, guard, topo, opts, ctl, progress, &mut report),
         Job::RecycleBin => {
             let items = crate::recycle::list(topo);
-            let paths: Vec<PathBuf> = items.iter().flat_map(|i| i.paths()).collect();
-            report.title = format!(
-                "Recycle Bin: {}",
-                plural(items.len() as u64, "deleted item", "deleted items")
-            );
-            run_files(&paths, guard, topo, opts, ctl, progress, &mut report);
+            run_bin(&items, guard, topo, opts, ctl, progress, &mut report);
+            if !opts.dry_run {
+                crate::recycle::refresh_icon();
+            }
+        }
+        Job::BinItems(items) => {
+            run_bin(items, guard, topo, opts, ctl, progress, &mut report);
             if !opts.dry_run {
                 crate::recycle::refresh_icon();
             }
@@ -453,10 +556,12 @@ pub fn run_with(
                         human_size(v.total)
                     ));
                 } else {
-                    match crate::raw::RawDevice::open_volume(v.letter) {
+                    match confirmed(opts, topo.volume_identity(v.letter))
+                        .and_then(|id| crate::raw::RawDevice::open_volume(v.letter, &id))
+                    {
                         Ok(mut dev) => {
                             let name = format!("Volume {}", v.title());
-                            run_device(&mut dev, &name, opts, ctl, progress, &mut report);
+                            run_device(&mut dev, false, &name, opts, ctl, progress, &mut report);
                             dev.finish();
                             if report.outcome == Outcome::Completed {
                                 report.notes.push(
@@ -502,10 +607,12 @@ pub fn run_with(
                         }
                     ));
                 } else {
-                    match crate::raw::RawDevice::open_disk(d.number) {
+                    match confirmed(opts, topo.disk_identity(d.number))
+                        .and_then(|id| crate::raw::RawDevice::open_disk(d.number, &id))
+                    {
                         Ok(mut dev) => {
                             let name = d.title();
-                            run_device(&mut dev, &name, opts, ctl, progress, &mut report);
+                            run_device(&mut dev, true, &name, opts, ctl, progress, &mut report);
                             dev.finish();
                             if report.outcome == Outcome::Completed {
                                 report.notes.push(
@@ -539,7 +646,7 @@ pub fn run_with(
             }
         },
         Job::Image { path } => {
-            let abs = std::path::absolute(path).unwrap_or_else(|_| path.clone());
+            let abs = crate::util::full_path(path);
             match guard.check_path(&abs) {
                 Err(f) => apply_fail(&mut report, f),
                 Ok(()) => match std::fs::metadata(crate::util::long_path(&abs)) {
@@ -565,7 +672,15 @@ pub fn run_with(
                             match ImageDevice::open(&crate::util::long_path(&abs)) {
                                 Ok(mut dev) => {
                                     let name = display_path(&abs);
-                                    run_device(&mut dev, &name, opts, ctl, progress, &mut report);
+                                    run_device(
+                                        &mut dev,
+                                        false,
+                                        &name,
+                                        opts,
+                                        ctl,
+                                        progress,
+                                        &mut report,
+                                    );
                                 }
                                 Err(e) => apply_fail(
                                     &mut report,
@@ -758,6 +873,91 @@ mod tests {
         assert!(flash_advice(Media::Ssd, true, None, 1).is_empty());
         let a = flash_advice(Media::Flash, false, Some(true), 1);
         assert!(a[0].contains("USB sticks"));
+    }
+
+    #[test]
+    fn a_drive_swapped_after_the_confirmation_is_refused() {
+        let before = test_topology();
+        let mut after = before.clone();
+        after.disks[2].layout = "mbr:22222222".into();
+        let run = |job: Job, identity: Option<Identity>| {
+            let mut o = opts("random");
+            o.identity = identity;
+            run_with(
+                &job,
+                &o,
+                &Guard::new(&Default::default()),
+                &after,
+                &Control::new(),
+                &mut |_| {},
+            )
+        };
+        let mut wrong = before.disk_identity(2).unwrap();
+        wrong.disks[0].number = 4242;
+        for (job, id) in [
+            (Job::Disk { number: 2 }, wrong),
+            (
+                Job::Volume { letter: 'E' },
+                before.volume_identity('E').unwrap(),
+            ),
+        ] {
+            let r = run(job, Some(id));
+            assert_eq!(r.outcome, Outcome::Refused);
+            assert_eq!(r.errors, [safety::CHANGED]);
+            assert_eq!(r.bytes_written, 0);
+        }
+    }
+
+    #[test]
+    fn a_cancelled_wipe_says_what_is_left() {
+        let path = std::env::temp_dir().join(format!("shredforge-half-{}.img", std::process::id()));
+        std::fs::write(&path, vec![0x55u8; 4 << 20]).unwrap();
+        let ctl = Control::new();
+        let r = run_with(
+            &Job::Image { path: path.clone() },
+            &opts("random"),
+            &Guard::new(&Default::default()),
+            &test_topology(),
+            &ctl,
+            &mut |p| {
+                if p.done > 0 {
+                    ctl.cancel()
+                }
+            },
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(r.outcome, Outcome::Cancelled);
+        assert_eq!(r.bytes_written, 1 << 20);
+        assert!(r.notes.iter().any(|n| n.contains("run the job again")));
+    }
+
+    #[test]
+    fn only_the_confirmed_bin_items_are_shredded() {
+        let dir = std::env::temp_dir().join(format!("shredforge-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for id in ["AAA", "BBB", "CCC"] {
+            let info = crate::recycle::make_info(&format!("D:\\{id}.txt"), 3, 0);
+            std::fs::write(dir.join(format!("$I{id}.txt")), info).unwrap();
+            std::fs::write(dir.join(format!("$R{id}.txt")), b"abc").unwrap();
+        }
+        let mut items = crate::recycle::list_bin_dir(&dir);
+        assert_eq!(items.len(), 3);
+        items.pop(); // CCC was not confirmed.
+        for p in items[1].paths() {
+            std::fs::remove_file(p).unwrap(); // BBB was restored meanwhile.
+        }
+        let r = go(&Job::BinItems(items), &opts("random"));
+        assert_eq!(r.outcome, Outcome::Completed, "{:?}", r.items);
+        assert_eq!(r.files, 2);
+        assert_eq!(r.title, "Recycle Bin: 1 deleted item");
+        assert!(r
+            .notes
+            .iter()
+            .any(|n| n.starts_with("1 item was no longer")));
+        let left = crate::recycle::list_bin_dir(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].name(), "CCC.txt");
     }
 
     #[test]

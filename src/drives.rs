@@ -16,6 +16,7 @@ use windows::Win32::System::IO::DeviceIoControl;
 
 pub(crate) const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
 pub(crate) const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
+const IOCTL_DISK_GET_DRIVE_LAYOUT_EX: u32 = 0x0007_0050;
 pub(crate) const IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: u32 = 0x0007_00A0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -70,6 +71,12 @@ pub struct Volume {
     /// ShredForge is running from this volume.
     pub hosts_app: bool,
     pub has_pagefile: bool,
+    /// The partition the firmware starts this PC from.
+    pub is_boot: bool,
+    /// The serial number Windows gave the volume when it was formatted.
+    pub serial: u32,
+    /// Where the volume lies: `(disk, first byte, length)`.
+    pub extents: Vec<(u32, u64, u64)>,
     pub media: Media,
     /// The drive accepts TRIM.
     pub trim: bool,
@@ -91,6 +98,8 @@ impl Volume {
             Some("ShredForge runs from here")
         } else if self.has_pagefile {
             Some("Holds a Windows paging file")
+        } else if self.is_boot {
+            Some("This PC starts from here")
         } else if matches!(self.kind, VolumeKind::Network | VolumeKind::Optical) {
             Some("Not a local disk volume")
         } else {
@@ -113,6 +122,9 @@ pub struct Disk {
     /// The firmware starts this PC from this disk.
     pub is_boot: bool,
     pub sector_size: u32,
+    /// The partition table in short (disk signature or GUID, and where the
+    /// partitions are): tells two drives of the same model apart.
+    pub layout: String,
 }
 
 impl Disk {
@@ -123,6 +135,49 @@ impl Disk {
             &self.model
         };
         format!("Disk {} · {model}", self.number)
+    }
+}
+
+impl Disk {
+    /// Is this the same drive, with the same partitions, as `other`?
+    pub fn same_as(&self, other: &Disk) -> bool {
+        self.number == other.number
+            && self.size == other.size
+            && self.model == other.model
+            && self.serial == other.serial
+            && self.layout == other.layout
+    }
+}
+
+/// What a confirmation was given for: the disks involved and, for a volume,
+/// the volume itself. Drive letters and disk numbers are handed out again
+/// when a drive is unplugged, so on their own they do not say which drive the
+/// user agreed to erase.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub disks: Vec<Disk>,
+    pub volume: Option<Volume>,
+}
+
+impl Identity {
+    pub fn same_as(&self, other: &Identity) -> bool {
+        let volumes = match (&self.volume, &other.volume) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.letter == b.letter
+                    && a.serial == b.serial
+                    && a.extents == b.extents
+                    && a.total == b.total
+            }
+            _ => false,
+        };
+        volumes
+            && self.disks.len() == other.disks.len()
+            && self
+                .disks
+                .iter()
+                .zip(&other.disks)
+                .all(|(a, b)| a.same_as(b))
     }
 }
 
@@ -139,6 +194,26 @@ impl Topology {
     }
     pub fn disk(&self, number: u32) -> Option<&Disk> {
         self.disks.iter().find(|d| d.number == number)
+    }
+    /// The identity of a whole disk as listed now.
+    pub fn disk_identity(&self, number: u32) -> Option<Identity> {
+        Some(Identity {
+            disks: vec![self.disk(number)?.clone()],
+            volume: None,
+        })
+    }
+    /// The identity of a volume and the disks it lies on.
+    pub fn volume_identity(&self, letter: char) -> Option<Identity> {
+        let v = self.volume(letter)?;
+        Some(Identity {
+            disks: v
+                .disks
+                .iter()
+                .filter_map(|n| self.disk(*n))
+                .cloned()
+                .collect(),
+            volume: Some(v.clone()),
+        })
     }
     pub fn volumes_on_disk(&self, number: u32) -> Vec<&Volume> {
         self.volumes
@@ -196,11 +271,15 @@ impl Topology {
             .or_else(|_| std::env::var("windir"))
             .ok()
             .and_then(|p| crate::util::drive_letter(std::path::Path::new(&p)));
+        // Followed to the real place, in case the program was started through
+        // a substituted drive letter or a link.
         let app_letter = std::env::current_exe()
             .ok()
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
             .and_then(|p| crate::util::drive_letter(&p));
         let pagefiles = pagefile_letters();
         let boot_disk = firmware_boot_disk();
+        let boot_partition = system_partition_extents();
 
         let mut volumes = Vec::new();
         let mask = unsafe { GetLogicalDrives() };
@@ -213,6 +292,7 @@ impl Topology {
             v.is_system = Some(letter) == system_letter;
             v.hosts_app = Some(letter) == app_letter;
             v.has_pagefile = pagefiles.contains(&letter);
+            v.is_boot = !boot_partition.is_empty() && v.extents == boot_partition;
             volumes.push(v);
         }
 
@@ -221,7 +301,8 @@ impl Topology {
         for n in 0..64u32 {
             match read_disk(n) {
                 Some(mut d) => {
-                    d.is_boot = Some(n) == boot_disk;
+                    d.is_boot =
+                        Some(n) == boot_disk || boot_partition.iter().any(|(disk, ..)| *disk == n);
                     disks.push(d);
                     misses = 0;
                 }
@@ -281,6 +362,109 @@ pub(crate) fn parse_arc_rdisk(arc: &str) -> Option<u32> {
     let at = lower.find("rdisk(")? + 6;
     let end = lower[at..].find(')')? + at;
     lower[at..end].parse().ok()
+}
+
+/// Where the partition the firmware starts from is. Windows Setup records it
+/// as `\Device\HarddiskVolume1`; the disk number in `FirmwareBootDevice` is the
+/// firmware's own count and need not be the one Windows uses.
+fn system_partition_extents() -> Vec<(u32, u64, u64)> {
+    let device: Option<String> = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+        .open_subkey("SYSTEM\\Setup")
+        .and_then(|k| k.get_value("SystemPartition"))
+        .ok();
+    device
+        .filter(|d| d.starts_with("\\Device\\"))
+        .and_then(|d| open_query(&format!("\\\\?\\GLOBALROOT{d}")))
+        .map(|f| extents_of(&f))
+        .unwrap_or_default()
+}
+
+/// The places on the physical disks behind an open volume.
+pub(crate) fn extents_of(file: &File) -> Vec<(u32, u64, u64)> {
+    let mut out = vec![0u8; 8 + 24 * 32];
+    match ioctl(file, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &[], &mut out) {
+        Ok(n) => parse_extents(&out[..(n as usize).min(out.len())]),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// `VOLUME_DISK_EXTENTS`: a count, then 24 bytes per extent.
+pub(crate) fn parse_extents(b: &[u8]) -> Vec<(u32, u64, u64)> {
+    if b.len() < 8 {
+        return Vec::new();
+    }
+    (0..u32_at(b, 0) as usize)
+        .map(|i| 8 + i * 24)
+        .take_while(|at| at + 24 <= b.len())
+        .map(|at| {
+            (
+                u32_at(b, at),
+                i64_at(b, at + 8).max(0) as u64,
+                i64_at(b, at + 16).max(0) as u64,
+            )
+        })
+        .collect()
+}
+
+/// The partition table of an open disk, in the short form of [`Disk::layout`].
+fn layout_of(file: &File) -> String {
+    let mut out = vec![0u8; 48 + 144 * 256];
+    match ioctl(file, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut out) {
+        Ok(n) => layout_text(&out[..(n as usize).min(out.len())]),
+        Err(_) => String::new(),
+    }
+}
+
+/// `DRIVE_LAYOUT_INFORMATION_EX`: style, partition count, the MBR signature or
+/// the GPT disk GUID, then 144 bytes per partition from byte 48.
+pub(crate) fn layout_text(b: &[u8]) -> String {
+    if b.len() < 48 {
+        return String::new();
+    }
+    let mut text = match u32_at(b, 0) {
+        0 => format!("mbr:{:08x}", u32_at(b, 8)),
+        1 => {
+            let guid: String = b[8..24].iter().map(|x| format!("{x:02x}")).collect();
+            format!("gpt:{guid}")
+        }
+        _ => return "raw".into(),
+    };
+    for i in 0..u32_at(b, 4) as usize {
+        let at = 48 + i * 144;
+        if at + 24 > b.len() {
+            break;
+        }
+        let (start, len) = (i64_at(b, at + 8), i64_at(b, at + 16));
+        if len > 0 {
+            text.push_str(&format!(",{start:x}+{len:x}"));
+        }
+    }
+    text
+}
+
+/// The serial number of the volume that holds `path`, 0 when unknown.
+pub fn volume_serial(path: &std::path::Path) -> u32 {
+    let Some(letter) = crate::util::drive_letter(path) else {
+        return 0;
+    };
+    let root = wide(&format!("{letter}:\\"));
+    let mut serial = 0u32;
+    // SAFETY: a NUL-terminated root path and a plain out-value.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            PCWSTR(root.as_ptr()),
+            None,
+            Some(&mut serial),
+            None,
+            None,
+            None,
+        )
+    };
+    if ok.is_ok() {
+        serial
+    } else {
+        0
+    }
 }
 
 /// Opens a device without asking for read or write access: enough for queries,
@@ -474,7 +658,7 @@ fn read_volume(letter: char) -> Volume {
         if GetVolumeInformationW(
             PCWSTR(root.as_ptr()),
             Some(&mut label),
-            None,
+            Some(&mut v.serial),
             None,
             None,
             Some(&mut fs),
@@ -498,17 +682,10 @@ fn read_volume(letter: char) -> Volume {
         }
     }
     if let Some(file) = open_query(&format!("\\\\.\\{letter}:")) {
-        let mut out = vec![0u8; 8 + 24 * 32];
-        if let Ok(n) = ioctl(&file, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &[], &mut out) {
-            let count = u32_at(&out, 0) as usize;
-            for i in 0..count {
-                let at = 8 + i * 24;
-                if at + 4 <= n as usize {
-                    let disk = u32_at(&out, at);
-                    if !v.disks.contains(&disk) {
-                        v.disks.push(disk);
-                    }
-                }
+        v.extents = extents_of(&file);
+        for (disk, ..) in &v.extents {
+            if !v.disks.contains(disk) {
+                v.disks.push(*disk);
             }
         }
         let facts = device_facts(&file);
@@ -521,13 +698,19 @@ fn read_volume(letter: char) -> Volume {
 
 fn read_disk(number: u32) -> Option<Disk> {
     let file = open_query(&format!("\\\\.\\PhysicalDrive{number}"))?;
+    Some(disk_facts(number, &file))
+}
+
+/// Everything known about the disk behind an open handle.
+pub(crate) fn disk_facts(number: u32, file: &File) -> Disk {
     let mut d = Disk {
         number,
         sector_size: 512,
+        layout: layout_of(file),
         ..Default::default()
     };
     let mut out = [0u8; 256];
-    if let Ok(n) = ioctl(&file, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &[], &mut out) {
+    if let Ok(n) = ioctl(file, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &[], &mut out) {
         if n >= 32 {
             let sector = u32_at(&out, 20);
             if sector.is_power_of_two() && sector >= 512 {
@@ -536,8 +719,8 @@ fn read_disk(number: u32) -> Option<Disk> {
             d.size = i64_at(&out, 24).max(0) as u64;
         }
     }
-    let facts = device_facts(&file);
-    let (media, trim) = media_facts(&file, facts.as_ref());
+    let facts = device_facts(file);
+    let (media, trim) = media_facts(file, facts.as_ref());
     d.media = media;
     d.trim = trim;
     if let Some(f) = facts {
@@ -546,7 +729,7 @@ fn read_disk(number: u32) -> Option<Disk> {
         d.bus = bus_name(f.bus).to_string();
         d.removable = f.removable;
     }
-    Some(d)
+    d
 }
 
 /// Whether Windows sends TRIM to drives when files are deleted (the
@@ -680,6 +863,49 @@ mod tests {
             let p = format!("{}:\\x", v.letter);
             assert_eq!(t.trim_of(std::path::Path::new(&p)), v.trim);
         }
+    }
+
+    #[test]
+    fn a_swapped_twin_is_not_the_confirmed_drive() {
+        let mut t = test_topology();
+        t.disks[2].layout = "mbr:11111111,100000+1000".into();
+        t.volumes[2].serial = 7;
+        let disk = t.disk_identity(2).unwrap();
+        let volume = t.volume_identity('e').unwrap();
+        assert!(disk.same_as(&t.disk_identity(2).unwrap()));
+        assert!(volume.same_as(&t.volume_identity('E').unwrap()));
+        assert!(!disk.same_as(&t.disk_identity(3).unwrap()));
+        // The free space changes all the time and says nothing.
+        t.volumes[2].free -= 1000;
+        assert!(volume.same_as(&t.volume_identity('E').unwrap()));
+        // Same model, size and serial number, other partition table.
+        t.disks[2].layout = "mbr:22222222,100000+1000".into();
+        assert!(!disk.same_as(&t.disk_identity(2).unwrap()));
+        assert!(!volume.same_as(&t.volume_identity('E').unwrap()));
+        assert!(t.disk_identity(42).is_none());
+    }
+
+    #[test]
+    fn layouts_and_extents_are_decoded() {
+        let mut b = vec![0u8; 48 + 2 * 144];
+        b[4..8].copy_from_slice(&2u32.to_le_bytes());
+        b[8..12].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        b[48 + 8..48 + 16].copy_from_slice(&0x10_0000i64.to_le_bytes());
+        b[48 + 16..48 + 24].copy_from_slice(&0x2000i64.to_le_bytes());
+        assert_eq!(layout_text(&b), "mbr:12345678,100000+2000");
+        b[0] = 1;
+        assert!(layout_text(&b).starts_with("gpt:78563412"));
+        b[0] = 2;
+        assert_eq!(layout_text(&b), "raw");
+        assert_eq!(layout_text(&b[..20]), "");
+
+        let mut e = vec![0u8; 8 + 24];
+        e[0] = 3; // More than there is room for.
+        e[8..12].copy_from_slice(&5u32.to_le_bytes());
+        e[16..24].copy_from_slice(&4096i64.to_le_bytes());
+        e[24..32].copy_from_slice(&8192i64.to_le_bytes());
+        assert_eq!(parse_extents(&e), [(5, 4096, 8192)]);
+        assert!(parse_extents(&[]).is_empty());
     }
 
     #[test]

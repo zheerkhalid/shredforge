@@ -6,11 +6,13 @@ use super::theme::{pal, regular, semibold, Icon, Palette};
 use super::widgets;
 use crate::drives::{Media, VolumeKind};
 use crate::jobs::Job;
+use crate::recycle::BinItem;
 use crate::util::{display_path, human_size, plural};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText,
     Sense, Stroke, Ui,
 };
+use std::path::PathBuf;
 
 fn media_color(p: &Palette, m: Media) -> Color32 {
     match m {
@@ -808,8 +810,28 @@ impl App {
         };
         let mut go = false;
         let has = !self.bin.is_empty();
+        let picked: Vec<BinItem> = self
+            .bin
+            .iter()
+            .filter(|i| i.key().is_some_and(|k| self.bin_picked.contains(k)))
+            .cloned()
+            .collect();
+        let label = if picked.is_empty() || picked.len() == self.bin.len() {
+            "Shred the Recycle Bin…".to_string()
+        } else {
+            format!(
+                "Shred {} ({})…",
+                plural(picked.len() as u64, "chosen item", "chosen items"),
+                human_size(picked.iter().map(|i| i.size).sum())
+            )
+        };
+        let mut toggle: Option<PathBuf> = None;
+        let mut toggle_all = false;
         Self::page_header(ui, "Recycle Bin", &subtitle, |ui| {
-            if widgets::danger_button(ui, &Icon::SHRED.with("Shred the Recycle Bin…"), has)
+            if widgets::danger_button(ui, &Icon::SHRED.with(&label), has)
+                .on_hover_text(
+                    "Tick items to shred only those; without ticks the whole bin is shredded",
+                )
                 .clicked()
             {
                 go = true;
@@ -836,14 +858,30 @@ impl App {
             });
         } else {
             let w = ui.available_width() - 24.0;
-            let (c_name, c_from, c_date, c_size) = (52.0, w * 0.36, w - 250.0, w - 16.0);
+            let (c_name, c_from, c_date, c_size) = (84.0, w * 0.36, w - 250.0, w - 16.0);
             let h = ui.available_height();
             let bin = &self.bin;
+            let chosen = &self.bin_picked;
+            let all = picked.len() == bin.len();
             table_card(
                 ui,
                 h - 18.0,
                 "bin-list",
                 |ui, rect| {
+                    let tick = Rect::from_center_size(
+                        rect.left_center() + vec2(20.0, 0.0),
+                        vec2(28.0, 28.0),
+                    );
+                    let resp = ui
+                        .interact(tick, ui.id().with("bin-all"), Sense::click())
+                        .on_hover_text("Choose all or none");
+                    let state = match (all, picked.is_empty()) {
+                        (true, _) => Some(true),
+                        (_, true) => Some(false),
+                        _ => None,
+                    };
+                    widgets::paint_checkbox(ui, tick, state, resp.hovered());
+                    toggle_all = resp.clicked();
                     head(ui, rect, c_name, "NAME");
                     head(ui, rect, c_from, "DELETED FROM");
                     head(ui, rect, c_date, "DELETED ON");
@@ -852,13 +890,25 @@ impl App {
                 |ui| {
                     for item in bin {
                         let (rect, resp) = ui
-                            .allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
+                            .allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+                        if resp.clicked() {
+                            toggle = item.key().cloned();
+                        }
                         if resp.hovered() {
                             ui.painter()
                                 .rect_filled(rect, CornerRadius::same(8), p.hover);
                         }
+                        widgets::paint_checkbox(
+                            ui,
+                            Rect::from_center_size(
+                                rect.left_center() + vec2(20.0, 0.0),
+                                vec2(28.0, 28.0),
+                            ),
+                            Some(item.key().is_some_and(|k| chosen.contains(k))),
+                            resp.hovered(),
+                        );
                         ui.painter().text(
-                            rect.left_center() + vec2(24.0, 0.0),
+                            rect.left_center() + vec2(58.0, 0.0),
                             Align2::CENTER_CENTER,
                             if item.is_folder {
                                 Icon::FOLDER.glyph()
@@ -905,8 +955,25 @@ impl App {
                 },
             );
         }
+        if let Some(key) = toggle {
+            if !self.bin_picked.remove(&key) {
+                self.bin_picked.insert(key);
+            }
+        }
+        if toggle_all {
+            if picked.len() == self.bin.len() {
+                self.bin_picked.clear();
+            } else {
+                self.bin_picked = self.bin.iter().filter_map(|i| i.key().cloned()).collect();
+            }
+        }
         if go {
-            self.ask(Job::RecycleBin);
+            // The list as it is shown, not whatever is in the bin a minute later.
+            self.ask(Job::BinItems(if picked.is_empty() {
+                self.bin.clone()
+            } else {
+                picked
+            }));
         }
     }
 }

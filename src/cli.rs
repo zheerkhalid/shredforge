@@ -166,7 +166,10 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             }
             "--shred" => {
                 set_action(&mut action, a)?;
-                while let Some(next) = args.get(i + 1).filter(|v| !v.starts_with("--")) {
+                while let Some(next) = args
+                    .get(i + 1)
+                    .filter(|v| !v.starts_with("--") && *v != "-y")
+                {
                     action_paths.push(clean_path(next));
                     i += 1;
                 }
@@ -177,6 +180,9 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             "--recycle-bin" => set_action(&mut action, a)?,
             "--free-space" | "--wipe-volume" | "--wipe-disk" | "--wipe-image"
             | "--shred-contents" => {
+                if target.is_some() {
+                    return Err(format!("{a} can only be used once."));
+                }
                 set_action(&mut action, a)?;
                 target = Some(value(&mut i, a)?);
             }
@@ -213,6 +219,21 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     }
     if let Some(m) = &gui.method {
         crate::method::Method::resolve(m, "random")?;
+    }
+    if let Some(action) = &action {
+        if gui.demo {
+            return Err(format!(
+                "{action} cannot be combined with --demo: jobs on the command line are real. Use --dry-run to see what would happen."
+            ));
+        }
+        // `--shred-contents C:\My Files` without quotes arrives as `C:\My` and
+        // `Files`. Guessing would shred the wrong folder.
+        if action != "--shred" && !positional.is_empty() {
+            return Err(format!(
+                "Unexpected argument \"{}\". Put a path that contains spaces in quotes.",
+                positional[0].display()
+            ));
+        }
     }
     let method = gui.method.clone();
     let cli = |job: Job| {
@@ -415,6 +436,23 @@ mod tests {
         assert!(p(&["--shred", "x", "--method", "bogus", "--yes"]).is_err());
         assert!(p(&["--shred", "x", "--method"]).is_err());
         assert!(p(&["--shred", "x", "--recycle-bin"]).is_err());
+    }
+
+    #[test]
+    fn mistakes_that_would_hit_the_wrong_target_are_errors() {
+        for bad in [
+            &["--demo", "--shred", "E:\\a", "--yes"][..],
+            &["--demo", "--recycle-bin", "--yes"],
+            &["--shred-contents", "E:\\My", "Files", "--yes"],
+            &["--free-space", "E:", "F:", "--yes"],
+            &["--free-space", "E:", "--free-space", "F:", "--yes"],
+        ] {
+            assert!(p(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            job(&["--shred", "E:\\a.txt", "-y"]).job,
+            Job::Files(vec!["E:\\a.txt".into()])
+        );
     }
 
     #[test]

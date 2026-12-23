@@ -97,17 +97,43 @@ pub fn long_path(p: &Path) -> PathBuf {
     if s.starts_with("\\\\?\\") || s.starts_with("\\\\.\\") {
         return p.to_path_buf();
     }
-    let abs = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
-    };
+    let abs = full_path(p);
     let s = abs.to_string_lossy().replace('/', "\\");
     if let Some(rest) = s.strip_prefix("\\\\") {
         PathBuf::from(format!("\\\\?\\UNC\\{rest}"))
     } else {
         PathBuf::from(format!("\\\\?\\{s}"))
     }
+}
+
+/// The full form of a path. A path that is complete already is kept letter for
+/// letter: Windows' own normalisation drops trailing dots and spaces, which
+/// would turn `report.` into its neighbour `report`, a different file.
+pub fn full_path(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if p.is_absolute() && !s.split(['\\', '/']).any(|part| part == "." || part == "..") {
+        return p.to_path_buf();
+    }
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// Replaces a file in one step: the text goes to a neighbouring file first, so
+/// a crash or a full disk cannot leave half a file behind.
+pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut temp = path.as_os_str().to_os_string();
+    temp.push(format!(".{}.tmp", std::process::id()));
+    let temp = PathBuf::from(temp);
+    let write = || {
+        let mut f = std::fs::File::create(&temp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&temp, path)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })
 }
 
 /// Lower-case, backslashes, no `\\?\`, no trailing separator (except `c:\`
@@ -207,6 +233,18 @@ mod tests {
         );
         assert!(paths_from_text("just some words").is_empty());
         assert!(paths_from_text("").is_empty());
+    }
+
+    #[test]
+    fn a_full_path_is_not_rewritten() {
+        for odd in ["C:\\Data\\report.", "C:\\Data\\report ", "C:/Data/x"] {
+            assert_eq!(full_path(Path::new(odd)), PathBuf::from(odd));
+        }
+        assert_eq!(
+            full_path(Path::new("C:\\Data\\..\\x")),
+            PathBuf::from("C:\\x")
+        );
+        assert!(full_path(Path::new("x.txt")).is_absolute());
     }
 
     #[test]

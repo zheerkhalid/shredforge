@@ -3,7 +3,7 @@
 //! the command line asked for. Nothing in this file can be switched off.
 
 use crate::core::Fail;
-use crate::drives::{Disk, Topology, Volume};
+use crate::drives::{Disk, Identity, Topology, Volume};
 use crate::util::{display_path, long_path, norm};
 use std::path::{Path, PathBuf};
 
@@ -191,6 +191,15 @@ impl Guard {
             if rest.split('\\').filter(|s| !s.is_empty()).count() <= 2 {
                 return refuse("is the root of a network share.".into());
             }
+            // `\\\\pc\\c$\\Windows` is the same folder as `C:\\Windows`.
+            let mut parts = rest.splitn(3, '\\');
+            if let (Some(_), Some(share), Some(inner)) = (parts.next(), parts.next(), parts.next())
+            {
+                let s = share.as_bytes();
+                if s.len() == 2 && s[0].is_ascii_alphabetic() && s[1] == b'$' {
+                    self.check_norm(&format!("{}:\\{inner}", s[0] as char), shown)?;
+                }
+            }
         } else if !(n.len() > 2 && n.as_bytes()[1] == b':' && n.as_bytes()[2] == b'\\') {
             return refuse("is not a full path.".into());
         }
@@ -236,7 +245,7 @@ impl Guard {
         let abs = if path.is_absolute() {
             path.to_path_buf()
         } else {
-            std::path::absolute(path).map_err(|e| Fail::Refused(format!("Refused: {e}")))?
+            crate::util::full_path(path)
         };
         let shown = display_path(&abs);
         if shown.split(['\\', '/']).any(|part| part == "..") {
@@ -258,13 +267,57 @@ impl Guard {
     }
 }
 
-/// Is this a junction, symbolic link or other reparse point?
+/// Is this a junction, a symbolic link or another entry without data of its own?
+///
+/// Not every reparse point is a link: files and folders in OneDrive (and
+/// deduplicated files on a server) carry one too, but hold real data that has
+/// to be overwritten.
 pub fn is_link(path: &Path) -> bool {
+    reparse_tag(path).is_some_and(tag_is_link)
+}
+
+/// Is this a file or folder that a cloud service such as OneDrive keeps in sync?
+pub fn is_cloud(path: &Path) -> bool {
+    reparse_tag(path).is_some_and(|t| t & 0xFFFF_0FFF == 0x9000_001A)
+}
+
+/// The reparse tag of an item: `None` when it is not a reparse point, 0 when
+/// it is one but the tag cannot be read.
+fn reparse_tag(path: &Path) -> Option<u32> {
     use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    std::fs::symlink_metadata(long_path(path))
-        .map(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
-        .unwrap_or(false)
+    let long = long_path(path);
+    let meta = std::fs::symlink_metadata(&long).ok()?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return None;
+    }
+    let wide = crate::util::wide_path(&long);
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: a NUL-terminated name and a plain out-struct; the handle is closed at once.
+    unsafe {
+        match FindFirstFileW(windows::core::PCWSTR(wide.as_ptr()), &mut data) {
+            Ok(handle) => {
+                let _ = FindClose(handle);
+                Some(data.dwReserved0)
+            }
+            Err(_) => Some(0),
+        }
+    }
+}
+
+/// Tags that stand for something else (Windows calls them name surrogates:
+/// symbolic links, junctions), and the few special entries without contents
+/// (app aliases, sockets and pipes of WSL). An unknown tag (0) counts as a
+/// link, because a link is never followed.
+fn tag_is_link(tag: u32) -> bool {
+    const NAME_SURROGATE: u32 = 0x2000_0000;
+    tag == 0
+        || tag & NAME_SURROGATE != 0
+        || matches!(
+            tag,
+            0x8000_001B | 0x8000_0023 | 0x8000_0024 | 0x8000_0025 | 0x8000_0026
+        )
 }
 
 /// Where the item really is: every link in the folders leading to it is
@@ -309,6 +362,9 @@ pub fn check_volume_wipe(topo: &Topology, letter: char) -> Result<&Volume, Fail>
     if v.has_pagefile {
         return refuse("holds a Windows paging file.");
     }
+    if v.is_boot {
+        return refuse("holds the files this PC starts from.");
+    }
     Ok(v)
 }
 
@@ -333,11 +389,25 @@ pub fn check_disk_wipe(topo: &Topology, number: u32) -> Result<&Disk, Fail> {
         if v.has_pagefile {
             return refuse("holds a Windows paging file.");
         }
+        if v.is_boot {
+            return refuse("is the disk this PC starts from.");
+        }
     }
     if d.is_boot {
         return refuse("is the disk this PC starts from.");
     }
     Ok(d)
+}
+
+/// Shown when the drive in front of us is not the one that was confirmed.
+pub const CHANGED: &str = "Refused: this is no longer the drive you confirmed. It was changed or another drive took its place. Nothing was written. Look at the list again and confirm once more.";
+
+/// Is the drive that is there now the one the user agreed to erase?
+pub fn check_same(expected: &Identity, now: Option<&Identity>) -> Result<(), Fail> {
+    match now {
+        Some(now) if expected.same_as(now) => Ok(()),
+        _ => Err(Fail::Refused(CHANGED.into())),
+    }
 }
 
 /// May free space on this volume be wiped? (This only creates and deletes
@@ -358,6 +428,43 @@ pub fn check_free_space_wipe(topo: &Topology, letter: char) -> Result<&Volume, F
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_real_links_count_as_links() {
+        for link in [0, 0xA000_0003u32, 0xA000_000C, 0xA000_001D, 0x8000_001B] {
+            assert!(tag_is_link(link), "{link:x}");
+        }
+        // OneDrive (every variant), deduplicated and Windows-compressed files.
+        for data in [0x9000_001Au32, 0x9000_601A, 0x8000_0013, 0x8000_0017] {
+            assert!(!tag_is_link(data), "{data:x}");
+        }
+    }
+
+    #[test]
+    fn administrative_shares_are_the_drives_they_stand_for() {
+        let g = Guard::new(&GuardPaths {
+            windows: Some("C:\\Windows".into()),
+            ..Default::default()
+        });
+        for bad in [
+            "\\\\localhost\\C$\\Windows\\System32",
+            "\\\\127.0.0.1\\c$\\windows",
+            "\\\\pc\\c$",
+        ] {
+            assert!(g.check_norm(&norm(Path::new(bad)), bad).is_err(), "{bad}");
+        }
+        let fine = "\\\\nas\\c$\\Old";
+        assert!(g.check_norm(&norm(Path::new(fine)), fine).is_ok());
+    }
+
+    #[test]
+    fn the_partition_the_pc_starts_from_is_refused() {
+        let mut t = crate::drives::test_topology();
+        assert!(check_volume_wipe(&t, 'E').is_ok() && check_disk_wipe(&t, 2).is_ok());
+        t.volumes[2].is_boot = true;
+        assert!(check_volume_wipe(&t, 'E').is_err());
+        assert!(check_disk_wipe(&t, 2).is_err());
+    }
     use crate::drives::test_topology;
 
     fn guard() -> Guard {
