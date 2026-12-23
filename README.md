@@ -13,7 +13,7 @@ Shred files, folders, free space, whole partitions and whole disks, from the app
   <img alt="Platform" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows11&logoColor=white" />
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-B7410E?style=for-the-badge&logo=rust&logoColor=white" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-E0294A?style=for-the-badge" />
-  <img alt="EXE size" src="https://img.shields.io/badge/EXE-4.6%20MB-FF7A1A?style=for-the-badge" />
+  <img alt="EXE size" src="https://img.shields.io/badge/EXE-4.7%20MB-FF7A1A?style=for-the-badge" />
 </p>
 
 <p>
@@ -195,7 +195,7 @@ Get it from the [**latest release**](https://github.com/zheerkhalid/shredforge/r
 |---|---|
 | `ShredForge-Setup.exe` | Per-user installer with the right-click menu, shortcuts and an uninstaller |
 | `ShredForge-x.y.z-portable-x64.zip` | Portable: unzip and run. The right-click menu can be added from Settings |
-| `ShredForge.exe` | The bare 4.6 MB EXE |
+| `ShredForge.exe` | The bare 4.7 MB EXE |
 
 What changed in each version is in the [**changelog**](CHANGELOG.md).
 
